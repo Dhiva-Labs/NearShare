@@ -343,7 +343,7 @@ class NearShareWindow(Adw.ApplicationWindow):
     def __init__(self, application: "NearShareApplication") -> None:
         super().__init__(application=application, title="NearShare",
                          default_width=500, default_height=740,
-                         width_request=360, height_request=440)
+                         width_request=360, height_request=294)
         self.app = application
         # Every transfer is a session with an id of its own (see
         # NearShareService.events_for): names are chosen by the devices,
@@ -435,16 +435,52 @@ class NearShareWindow(Adw.ApplicationWindow):
         self.toast_overlay = Adw.ToastOverlay()
         toolbar_view.set_content(self.toast_overlay)
 
-        # Adw.PreferencesPage scrolls by itself; wrapping it in another
-        # ScrolledWindow only nested two scrollers.
-        page = Adw.PreferencesPage()
-        self.toast_overlay.set_child(page)
+        # Three parts, put together by _arrange: one column that scrolls
+        # as a whole, or, with room beside each other, the devices on the
+        # left and everything else on the right.
+        self._visibility_part = self._build_visibility_group()
+        self._build_field()
+        self._rest_part = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
+                                  spacing=20)
+        for group in (self._build_transfers_group(), self._build_setup_group(),
+                      self._build_direct_mode_group()):
+            self._rest_part.append(group)
 
-        page.add(self._build_visibility_group())
-        page.add(self._build_nearby_group())
-        page.add(self._build_transfers_group())
-        page.add(self._build_setup_group())
-        page.add(self._build_direct_mode_group())
+        def column() -> Gtk.Box:
+            return Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14,
+                           margin_top=14, margin_bottom=18, margin_start=12,
+                           margin_end=12)
+
+        def scroller(child: Gtk.Widget) -> Gtk.ScrolledWindow:
+            return Gtk.ScrolledWindow(
+                child=child, hscrollbar_policy=Gtk.PolicyType.NEVER)
+
+        self._one, self._left, self._right = column(), column(), column()
+        self._one_page = scroller(Adw.Clamp(child=self._one, maximum_size=640))
+        left = scroller(self._left)
+        left.set_hexpand(True)
+        right = scroller(self._right)
+        right.set_size_request(340, -1)
+        # Lists get no better by being wider; the devices take the rest.
+        right = Adw.Clamp(child=right, maximum_size=400, hexpand=False)
+        self._two_page = Gtk.Box()
+        for widget in (left, Gtk.Separator(
+                orientation=Gtk.Orientation.VERTICAL), right):
+            self._two_page.append(widget)
+        # The switch above the devices, and the margins.
+        self.field.follow(self._one_page, lambda: 40 + self._visibility_part
+                          .measure(Gtk.Orientation.VERTICAL, -1)[1])
+        self.field.follow(left, lambda: 32)
+        self._wide: bool | None = None
+        self._arrange(False)
+        beside = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(
+            "min-width: 720sp and min-aspect-ratio: 1/1"))
+        # Not in the signal itself: it comes in the middle of a layout.
+        beside.connect("apply", lambda _b: GLib.idle_add(
+            self._arrange, True, priority=GLib.PRIORITY_HIGH_IDLE))
+        beside.connect("unapply", lambda _b: GLib.idle_add(
+            self._arrange, False, priority=GLib.PRIORITY_HIGH_IDLE))
+        self.add_breakpoint(beside)
         # The service is usually still starting when the window is built
         # (registering on mDNS takes a second or two). Show the state it
         # is heading for rather than an "off" switch that flips itself.
@@ -456,6 +492,26 @@ class NearShareWindow(Adw.ApplicationWindow):
         add_file_drop(self.toast_overlay, self.stage_files, self.field)
 
         self.refresh_setup_status()
+
+    def _arrange(self, wide: bool) -> bool:
+        """One column, or two beside each other."""
+        if wide == self._wide:
+            return False
+        self._wide = wide
+        focus = self.get_focus()
+        parts = (self._visibility_part, self.field, self._rest_part)
+        for part in parts:
+            if part.get_parent() is not None:
+                part.get_parent().remove(part)
+        for part in parts:
+            (self._one if not wide else self._left if part is self.field
+             else self._right).append(part)
+        self.field.set_vexpand(wide)
+        self.toast_overlay.set_child(self._two_page if wide else self._one_page)
+        self.field.refit()
+        if focus is not None and focus.get_root() is self:
+            focus.grab_focus()
+        return False
 
     def _build_setup_group(self) -> Adw.PreferencesGroup:
         """The setup tips: whatever desktop integration isn't done yet
@@ -534,16 +590,19 @@ class NearShareWindow(Adw.ApplicationWindow):
             lambda: self._menu_command, self._copy_to_clipboard))
         self.setup_expander.add_row(self._setup_menu_row)
 
-        buttons = Gtk.Box(spacing=12, halign=Gtk.Align.END, margin_top=10,
-                          margin_bottom=10, margin_start=12, margin_end=12)
-        hide_button = Gtk.Button(label="Don't Show Again",
-                                 css_classes=["flat"])
-        hide_button.connect("clicked", self._on_hide_setup_clicked)
-        buttons.append(hide_button)
+        # Below each other: side by side they would not fit a narrow window
+        # with large text.
+        buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                          margin_top=10, margin_bottom=10, margin_start=12,
+                          margin_end=12)
         self._setup_button = Gtk.Button(
             label="Finish Setup", css_classes=["suggested-action"])
         self._setup_button.connect("clicked", self._on_finish_setup_clicked)
         buttons.append(self._setup_button)
+        hide_button = Gtk.Button(label="Don't Show Again",
+                                 css_classes=["flat"])
+        hide_button.connect("clicked", self._on_hide_setup_clicked)
+        buttons.append(hide_button)
         self.setup_expander.add_row(
             Adw.PreferencesRow(child=buttons, activatable=False,
                                selectable=False))
@@ -713,8 +772,7 @@ class NearShareWindow(Adw.ApplicationWindow):
         group.add(self._ble_health_row)
         return group
 
-    def _build_nearby_group(self) -> Adw.PreferencesGroup:
-        group = Adw.PreferencesGroup()
+    def _build_field(self) -> None:
         self.tray = Tray(self._choose_files_to_stage,
                          lambda: self._set_staged([]))
         self.field = NearbyField(self.tray)
@@ -725,9 +783,7 @@ class NearShareWindow(Adw.ApplicationWindow):
         self.field.set_placeholder(placeholder)
         self.devices = DeviceList(self.field, self._on_peer_activated,
                                   self._send_chosen)
-        group.add(self.field)
         self._settle_source = settle(6, self._on_search_settled)
-        return group
 
     def _on_search_settled(self) -> None:
         self._settle_source = 0

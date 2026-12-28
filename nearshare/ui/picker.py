@@ -153,7 +153,7 @@ class PickerWindow(Adw.ApplicationWindow):
         super().__init__(application=application,
                          title="Send with NearShare",
                          default_width=440, default_height=520,
-                         width_request=360, height_request=400)
+                         width_request=360, height_request=294)
         self.app = application
         self.files, self.rejected = split_sendable(files)
         self.total = total_size(self.files)
@@ -226,8 +226,10 @@ class PickerWindow(Adw.ApplicationWindow):
         box.append(self._lost)
         box.append(self.field)
         self._settling = settle(6, self._on_settled)
-        return Gtk.ScrolledWindow(child=box,
-                                  hscrollbar_policy=Gtk.PolicyType.NEVER)
+        scroller = Gtk.ScrolledWindow(
+            child=box, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.field.follow(scroller, lambda: 40 if self.rejected else 8)
+        return scroller
 
     def _on_settled(self) -> None:
         self._settling = 0
@@ -274,7 +276,8 @@ class PickerWindow(Adw.ApplicationWindow):
         for widget in (self.badge, self.progress_title, self.pin_display,
                        self.result_label, buttons):
             box.append(widget)
-        return clamp
+        return Gtk.ScrolledWindow(child=clamp,
+                                  hscrollbar_policy=Gtk.PolicyType.NEVER)
 
     # ------------------------------------------------------------- peers
 

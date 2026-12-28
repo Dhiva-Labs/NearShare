@@ -31,6 +31,8 @@ button.device {
   border-radius: 18px;
   font-weight: normal;
 }
+button.device.compact { border-radius: 12px; padding: 4px 10px; }
+button.device.large .caption-heading { font-size: 1em; }
 button.device .badge { transition: transform 160ms ease-out; }
 button.device:hover .badge,
 button.device:focus-visible .badge { transform: scale(1.06); }

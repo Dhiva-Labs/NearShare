@@ -66,6 +66,28 @@ def test_no_entry_claims_a_type() -> None:
     print("desktop entries: none lists a MIME type")
 
 
+def test_one_entry_in_the_app_grid() -> None:
+    """Up to 1.1.0 there were two: NearShare, and "NearShare (send to
+    phone)". Helpers may exist, but must not be shown."""
+    shown = [entry.name for entry in (ROOT / "data").glob("*.desktop")
+             if "\nNoDisplay=true\n" not in entry.read_text()]
+    assert shown == ["dev.dhivalabs.nearshare.desktop"], shown
+    snapcraft = (ROOT / "snap" / "snapcraft.yaml").read_text()
+    assert re.findall(r"^    desktop: (.*)$", snapcraft, re.M) == [
+        "usr/share/applications/dev.dhivalabs.nearshare.desktop"]
+    flatpak = (ROOT / "packaging" / "flatpak" /
+               "dev.dhivalabs.nearshare.yml").read_text()
+    assert re.findall(r"/app/share/applications/(\S+)", flatpak) == [
+        "dev.dhivalabs.nearshare.desktop"]
+    # The .deb, .rpm and Arch packages install data/*.desktop, and nothing
+    # NearShare writes for file managers goes where applications are listed.
+    assert not [p for p in filemanager.system_files("x")
+                if p.startswith("applications/")]
+    # A source checkout removes the old second entry when installed again.
+    assert "nearshare-send.desktop" in cli._LEGACY_DESKTOP_FILES
+    print("app grid: one entry in every kind of package")
+
+
 _QUERY = """
 import sys
 from gi.repository import Gio
@@ -74,6 +96,7 @@ for t in sys.argv[1:]:
     print(t, app.get_id() if app else None)
 offered = [a.get_id() for a in Gio.AppInfo.get_all() if a.supports_files()]
 print("offered", *offered)
+print("shown", *[a.get_id() for a in Gio.AppInfo.get_all() if a.should_show()])
 """
 
 
@@ -111,6 +134,7 @@ def test_defaults_with_a_real_desktop_database() -> None:
         "[Added Associations]\ntext/plain=nearshare_send.desktop;\n")
     before = defaults()
     assert before["application/octet-stream"] == "nearshare_send.desktop", before
+    assert before["shown"] == "nearshare_send.desktop", before
     assert before["image/heic"] == "nearshare_send.desktop", before
 
     # The update: the old entry is gone, the new ones are there. Nobody
@@ -122,6 +146,7 @@ def test_defaults_with_a_real_desktop_database() -> None:
     after = defaults()
     assert all(after[t] == "None" for t in types), after
     assert "dev.dhivalabs.nearshare.desktop" in after["offered"], after
+    assert after["shown"] == "dev.dhivalabs.nearshare.desktop", after
     print("defaults: 1.1.0 took over unclaimed types; now nothing opens with "
           "NearShare, and it is still offered under Open With")
 
@@ -343,6 +368,7 @@ def test_launchers_ignore_the_current_folder() -> None:
 
 def main() -> int:
     test_no_entry_claims_a_type()
+    test_one_entry_in_the_app_grid()
     test_defaults_with_a_real_desktop_database()
     test_repair_touches_only_our_entries()
     test_menu_script()

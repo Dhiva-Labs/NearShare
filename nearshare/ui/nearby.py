@@ -3,7 +3,9 @@ the files to hand over, and the devices nearby sitting around it.
 
   * NearbyField lays the devices out in curved rows, over rings that start
     at this computer. The rings are lit while it is visible to others and
-    dashed while it is hidden.
+    dashed while it is hidden. Where the picture does not fit, as in a
+    small tile, it becomes a plain list with the tray on top; with room to
+    spare the devices grow.
   * DeviceButton is one device: click it to send, or drop files on it. Its
     badge has a shape and a colour derived from the device's name, so the
     same phone looks the same every day. That is a memory aid and not an
@@ -151,11 +153,10 @@ class Badge(Gtk.Box):
         self._size = size
         self._lobes = 0
         self._progress: float | None = None
-        self._image = Gtk.Image(pixel_size=round(size * 0.42),
-                                halign=Gtk.Align.CENTER, hexpand=True,
+        self._image = Gtk.Image(halign=Gtk.Align.CENTER, hexpand=True,
                                 valign=Gtk.Align.CENTER)
         self.append(self._image)
-        self.set_size_request(size + 12, size + 12)
+        self.set_size(size)
         self.set_device(name, device_type)
 
     def set_device(self, name: str, device_type: int) -> None:
@@ -165,6 +166,15 @@ class Badge(Gtk.Box):
         self.add_css_class(f"id-{color}")
         self._image.set_from_icon_name(device_icon(device_type))
         self.queue_draw()
+
+    @property
+    def size(self) -> int:
+        return self._size
+
+    def set_size(self, size: int) -> None:
+        self._size = size
+        self._image.set_pixel_size(round(size * 0.42))
+        self.set_size_request(size + 12, size + 12)
 
     def set_progress(self, fraction: float | None) -> None:
         """0 to 1 draws a ring; None removes it."""
@@ -263,10 +273,13 @@ class DeviceButton(Gtk.Button):
     def __init__(self, peer: Peer, on_click: Callable[[], None],
                  on_files: Callable[[list[Path]], None] | None) -> None:
         super().__init__(css_classes=["flat", "device"])
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        self.set_child(box)
+        self._box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        self.set_child(self._box)
         self.badge = Badge(peer.device_name, peer.device_type)
-        box.append(self.badge)
+        self._box.append(self.badge)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
+                      valign=Gtk.Align.CENTER, hexpand=True)
+        self._box.append(box)
         # Names are arbitrarily long and up to anyone; two lines, then "…".
         self._name = Gtk.Label(
             wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=2,
@@ -289,6 +302,26 @@ class DeviceButton(Gtk.Button):
         if on_files is not None:
             add_file_drop(self, on_files)
         self._sync()
+
+    def set_look(self, compact: bool, badge_size: int) -> None:
+        """compact: one line of a list, with the badge beside the name."""
+        self.badge.set_size(badge_size)
+        self._box.set_orientation(Gtk.Orientation.HORIZONTAL if compact
+                                  else Gtk.Orientation.VERTICAL)
+        self._box.set_spacing(10 if compact else 2)
+        for label in (self._name, self._detail):
+            label.set_xalign(0.0 if compact else 0.5)
+            label.set_max_width_chars(
+                -1 if compact else 13 if badge_size <= BADGE_SIZE else 17)
+        self._name.set_lines(1 if compact else 2)
+        self._name.set_justify(Gtk.Justification.LEFT if compact
+                               else Gtk.Justification.CENTER)
+        for name, on in (("compact", compact),
+                         ("large", not compact and badge_size > BADGE_SIZE)):
+            if on:
+                self.add_css_class(name)
+            else:
+                self.remove_css_class(name)
 
     def set_peer(self, peer: Peer, ambiguous: bool) -> None:
         """ambiguous: another device goes by the same name, so show where
@@ -424,10 +457,13 @@ class NearbyField(Gtk.Box):
 
     __gtype_name__ = "NearShareNearbyField"
 
-    TILE = 116          # width of a device
-    ROW = 128           # height of a row of devices, at least
+    TILE = 116          # width of a device, at least
+    COLUMNS = 6         # devices in a row, at most
+    SPACE = 14          # between two devices, in either direction
     CURVE = 26          # how much lower the ends of a row are
-    GAP = 18            # between the last row and the tray
+    GAP = 18            # between the devices and the tray
+    MARGIN = 8          # above and below everything
+    LIST_COLUMN = 230   # width of a column when the devices are a list
 
     def __init__(self, tray: Tray) -> None:
         super().__init__(css_classes=["nearby"], hexpand=True,
@@ -444,6 +480,11 @@ class NearbyField(Gtk.Box):
         tray.set_parent(self)
         self._ping = 0.0
         self._animation: Adw.TimedAnimation | None = None
+        self.compact = False
+        self._scrollers: list[
+            tuple[Gtk.ScrolledWindow, Callable[[], int]]] = []
+        self._fitted_width = 0
+        self._fit_queued = False
 
     # ------------------------------------------------------------ content
 
@@ -465,6 +506,7 @@ class NearbyField(Gtk.Box):
         button.insert_before(self, self.tray)  # Tab order: devices, then tray
         if self._placeholder is not None:
             self._placeholder.set_visible(False)
+        self._queue_fit()
         self.ping()
 
     def remove_device(self, button: DeviceButton) -> None:
@@ -472,6 +514,7 @@ class NearbyField(Gtk.Box):
         button.unparent()
         if self._placeholder is not None:
             self._placeholder.set_visible(not self._devices)
+        self._queue_fit()
 
     def ping(self, times: int = 1) -> None:
         """Send a ring outwards: someone arrived, or a search started."""
@@ -489,36 +532,108 @@ class NearbyField(Gtk.Box):
 
     # ------------------------------------------------------------- layout
 
-    def _columns(self, width: int) -> int:
-        return max(1, min(5, width // self.TILE))
+    def follow(self, scroller: Gtk.ScrolledWindow,
+               reserved: Callable[[], int]) -> None:
+        """Adapt to the height of the scrolled area this is shown in, less
+        what is reserved for other things there."""
+        self._scrollers.append((scroller, reserved))
+        scroller.get_vadjustment().connect(
+            "notify::page-size", lambda *_: self.refit())
 
-    def _rows(self, width: int) -> list[list[DeviceButton]]:
-        """Fullest row nearest to this computer, as around a table."""
-        columns = self._columns(width)
+    def refit(self) -> None:
+        """Look again at the room there is."""
+        self._queue_fit()
+
+    def _queue_fit(self) -> None:
+        if not self._fit_queued:
+            self._fit_queued = True
+            GLib.idle_add(self._fit, priority=GLib.PRIORITY_HIGH_IDLE)
+
+    def _fit(self) -> bool:
+        """Choose the largest look that fits: the picture with large or
+        normal devices, else the list, which may scroll."""
+        self._fit_queued = False
+        width = self._fitted_width
+        if not width or not self._devices:
+            self.compact = False
+            self.queue_resize()
+            return False
+        # The height on screen; 0 as long as it is not known.
+        viewport = max([int(scroller.get_vadjustment().get_page_size()) - reserved()
+                        for scroller, reserved in self._scrollers
+                        if self.is_ancestor(scroller)] or [0])
+        for size in ((96, 80, BADGE_SIZE) if width >= 520 else (BADGE_SIZE,)):
+            self._set_look(False, size)
+            if viewport == 0 or self._total_height(width) <= viewport:
+                break
+        else:
+            self._set_look(True, 36)
+        self.queue_resize()
+        return False
+
+    def _set_look(self, compact: bool, badge_size: int) -> None:
+        self.compact = compact
+        for device in self._devices:
+            device.set_look(compact, badge_size)
+
+    def _arrange(self, width: int) -> tuple[list[tuple[int, int, int, int]], int]:
+        """(x, y, width, height) for every device, and their height
+        together. Devices never touch, whatever the size of the text."""
         devices = self._devices
+        if not devices:
+            return [], 0
+        vertical, horizontal = Gtk.Orientation.VERTICAL, Gtk.Orientation.HORIZONTAL
+        if self.compact:
+            space = 6
+            columns = max(1, min(3, len(devices), width // self.LIST_COLUMN))
+            tile = (width - (columns - 1) * space) // columns
+            tile_height = max(d.measure(vertical, tile)[1] for d in devices)
+            places = [((i % columns) * (tile + space),
+                       (i // columns) * (tile_height + space), tile, tile_height)
+                      for i in range(len(devices))]
+            return places, places[-1][1] + tile_height
+
+        tile = min(width, max(self.TILE, devices[0].badge.size + 44, *(
+            d.measure(horizontal, -1)[1] for d in devices)))
+        tile_height = max(d.measure(vertical, tile)[1] for d in devices)
+        columns = max(1, min(self.COLUMNS,
+                             (width + self.SPACE) // (tile + self.SPACE)))
+        # Fullest row nearest to this computer, as around a table.
         first = len(devices) % columns
-        rows = [devices[:first]] if first else []
-        return rows + [devices[i:i + columns]
-                       for i in range(first, len(devices), columns)]
+        counts = ([first] if first else []) + [columns] * (len(devices) // columns)
+        places, y = [], 0
+        for count in counts:
+            # Never wider than needed: a few devices stay close together.
+            step = (min((width - tile) / (count - 1), tile * 1.35)
+                    if count > 1 else 0)
+            lowest = 0
+            for i in range(count):
+                off = (i - (count - 1) / 2) * step
+                drop = round(self.CURVE * (2 * off / width) ** 2 * 1.6)
+                places.append((round(width / 2 + off - tile / 2), y + drop,
+                               tile, tile_height))
+                lowest = max(lowest, drop)
+            y += lowest + tile_height + self.SPACE
+        return places, y - self.SPACE
 
     def _measured(self, widget: Gtk.Widget, width: int) -> tuple[int, int]:
-        natural = min(width, widget.measure(Gtk.Orientation.HORIZONTAL, -1)[1])
-        minimum = widget.measure(Gtk.Orientation.HORIZONTAL, -1)[0]
-        natural = max(natural, minimum)
+        minimum, natural = widget.measure(Gtk.Orientation.HORIZONTAL, -1)[:2]
+        natural = max(minimum, min(width, natural))
         return natural, widget.measure(Gtk.Orientation.VERTICAL, natural)[1]
-
-    def _row_height(self) -> int:
-        """Two-line names and large fonts need more than the usual."""
-        return max(self.ROW, *(4 + d.measure(Gtk.Orientation.VERTICAL,
-                                             self.TILE)[1]
-                               for d in self._devices))
 
     def _upper_height(self, width: int) -> int:
         if self._devices:
-            return len(self._rows(width)) * self._row_height() + self.CURVE
+            return self._arrange(width)[1]
         if self._placeholder is not None:
-            return max(150, self._measured(self._placeholder, width)[1] + 16)
-        return self.ROW
+            return self._measured(self._placeholder, width)[1]
+        return 0
+
+    def _total_height(self, width: int) -> int:
+        # Room for the tallest thing the tray shows, so that the devices do
+        # not move under the pointer when it changes.
+        tray = max(self._measured(child, width)[1]
+                   for child in self._tray_pages())
+        return self._upper_height(width) + self.GAP + tray + 2 * self.MARGIN
 
     def do_get_request_mode(self) -> Gtk.SizeRequestMode:
         return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
@@ -529,14 +644,8 @@ class NearbyField(Gtk.Box):
             children = [self.tray, *([self._placeholder] if self._placeholder
                                      and not self._devices else [])]
             minimum = max(c.measure(orientation, -1)[0] for c in children)
-            minimum = max(minimum, self.TILE * 2)
             return minimum, max(minimum, self.TILE * 4), -1, -1
-        width = for_size if for_size > 0 else self.TILE * 3
-        # Room for the tallest thing the tray shows, so that the devices do
-        # not move under the pointer when it changes.
-        tray = max(self._measured(child, width)[1]
-                   for child in self._tray_pages())
-        height = self._upper_height(width) + self.GAP + tray + 8
+        height = self._total_height(for_size if for_size > 0 else self.TILE * 3)
         return height, height, -1, -1
 
     def _tray_pages(self) -> list[Gtk.Widget]:
@@ -553,23 +662,26 @@ class NearbyField(Gtk.Box):
             Graphene.Point().init(round(x), round(y))))
 
     def do_size_allocate(self, width: int, height: int, _baseline: int) -> None:
+        if width != self._fitted_width:
+            self._fitted_width = width
+            self._queue_fit()
         tray_width, tray_height = self._measured(self.tray, width)
-        self._tray_top = height - tray_height - 8
-        self._place(self.tray, (width - tray_width) / 2, self._tray_top,
+        upper = self._upper_height(width)
+        if self.compact:
+            # The list may be longer than the window: what is being sent,
+            # and the PIN, stay at the top.
+            tray_y, top = self.MARGIN, self.MARGIN + tray_height + self.GAP
+        else:
+            tray_y = height - tray_height - self.MARGIN
+            spare = tray_y - self.GAP - self.MARGIN - upper
+            top = self.MARGIN + max(0, spare) // 2
+        self._place(self.tray, (width - tray_width) / 2, tray_y,
                     tray_width, tray_height)
         if self._placeholder is not None and not self._devices:
             w, h = self._measured(self._placeholder, width)
-            self._place(self._placeholder, (width - w) / 2, 8, w, h)
-        row_height = self._row_height() if self._devices else self.ROW
-        for r, row in enumerate(self._rows(width)):
-            # Never wider than needed: a few devices stay close together.
-            step = min(width / len(row), self.TILE * 1.35)
-            for i, button in enumerate(row):
-                x = width / 2 + (i - (len(row) - 1) / 2) * step
-                off = (x - width / 2) / (width / 2)
-                self._place(button, x - self.TILE / 2,
-                            r * row_height + self.CURVE * off * off * 1.6,
-                            self.TILE, row_height - 4)
+            self._place(self._placeholder, (width - w) / 2, top, w, h)
+        for button, (x, y, w, h) in zip(self._devices, self._arrange(width)[0]):
+            self._place(button, x, top + y, w, h)
 
     # ------------------------------------------------------------ drawing
 
@@ -581,11 +693,11 @@ class NearbyField(Gtk.Box):
         stroke = Gsk.Stroke.new(1.5)
         if not self._visible:
             stroke.set_dash([3, 7])
-        for i in range(1, 5):
+        for i in range(1, 5) if not self.compact else ():
             snapshot.append_stroke(
                 _lobed(cx, cy, 34 + (reach - 34) * i / 4.4, 0), stroke,
                 _with_alpha(color, 0.34 - 0.06 * i))
-        if 0.0 < self._ping < 1.0:
+        if 0.0 < self._ping < 1.0 and not self.compact:
             snapshot.append_stroke(
                 _lobed(cx, cy, 34 + (reach - 34) * self._ping, 0),
                 Gsk.Stroke.new(4), _with_alpha(color, 0.5 * (1 - self._ping)))
@@ -634,8 +746,7 @@ def empty_state(on_look_again: Callable[[], None]) -> tuple[Gtk.Widget, Callable
     """The text shown while no device is there, and a function that says
     whether the search has only just begun."""
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
-                  valign=Gtk.Align.START, margin_top=10, margin_start=12,
-                  margin_end=12)
+                  valign=Gtk.Align.START, margin_start=12, margin_end=12)
     title = Gtk.Label(css_classes=["title-4"], wrap=True,
                       justify=Gtk.Justification.CENTER)
     text = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER,
