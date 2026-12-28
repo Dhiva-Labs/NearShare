@@ -30,6 +30,16 @@ button.device {
   padding: 8px 4px;
   border-radius: 18px;
   font-weight: normal;
+  /* Solid, so that the rings pass behind and never through a name. */
+  background-color: @window_bg_color;
+}
+button.device:hover {
+  background-color: mix(@window_bg_color, @window_fg_color, 0.07);
+}
+.empty-state {
+  padding: 6px;
+  border-radius: 16px;
+  background-color: @window_bg_color;
 }
 button.device.compact { border-radius: 12px; padding: 4px 10px; }
 button.device.large .caption-heading { font-size: 1em; }
@@ -37,12 +47,14 @@ button.device .badge { transition: transform 160ms ease-out; }
 button.device:hover .badge,
 button.device:focus-visible .badge { transform: scale(1.06); }
 button.device.ready {
-  background-color: alpha(@accent_bg_color, 0.05);
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.05);
   box-shadow: inset 0 0 0 1px alpha(@accent_color, 0.45);
 }
-button.device.ready:hover { background-color: alpha(@accent_bg_color, 0.18); }
+button.device.ready:hover {
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.18);
+}
 button.device.drop-highlight {
-  background-color: alpha(@accent_bg_color, 0.28);
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.28);
   box-shadow: inset 0 0 0 2px @accent_color;
 }
 button.device.drop-highlight .badge { transform: scale(1.16); }
@@ -51,22 +63,37 @@ button.device.drop-highlight .badge { transform: scale(1.16); }
 .tray {
   padding: 10px 14px;
   border-radius: 16px;
-  background-color: @card_bg_color;
+  /* In dark mode the card colour alone lets the rings shine through. */
+  background-color: @window_bg_color;
+  background-image: linear-gradient(@card_bg_color, @card_bg_color);
   box-shadow: 0 0 0 1px alpha(@window_fg_color, 0.12);
 }
 button.tray.empty {
   background-color: @window_bg_color;
+  background-image: none;
   box-shadow: none;
   border: 2px dashed alpha(@window_fg_color, 0.28);
   font-weight: normal;
 }
-button.tray.empty:hover { background-color: @card_bg_color; }
+button.tray.empty:hover {
+  background-image: linear-gradient(@card_bg_color, @card_bg_color);
+}
 .drop-highlight button.tray.empty {
   border-color: @accent_color;
-  background-color: alpha(@accent_bg_color, 0.14);
+  background-color: mix(@window_bg_color, @accent_bg_color, 0.14);
 }
 .paper { color: @view_bg_color; }
 .paper > image { color: alpha(@view_fg_color, 0.75); }
+
+.moment-area {
+  background-color: @card_bg_color;
+  border-top: 1px solid alpha(@window_fg_color, 0.15);
+}
+.moment-text {
+  padding: 8px 10px;
+  border-radius: 9px;
+  background-color: @view_bg_color;
+}
 
 .pin-digit {
   min-width: 38px;

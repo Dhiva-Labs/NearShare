@@ -19,17 +19,27 @@ shared one version number since then; the Debian package keeps its own `~noble1`
   where the picture has no room. Nothing overlaps or is cut off from 360x294 up, also with large text.
 - Only one NearShare shows in the app grid. "NearShare (send to phone)" goes away on update.
 - The send window opened from the right-click menu uses the same picture.
-- Incoming requests list every file with its type and size. Accept works after a moment and is no
-  longer the default button.
+- Requests no longer open a dialog or bring the window up. They appear at the bottom of the window,
+  with every file, its size and the PIN, turn into the progress and then into Open and Show in Files.
+  With the window closed, one notification does the same, stays until it is answered, and goes away
+  when the sender gives up. Several requests wait for their turn. Accept works after a moment and is
+  not the default button.
+- Preferences, trusted devices, setup and Direct mode are pages of the window instead of dialogs, one
+  click away with the gear button. Changes apply at once.
+- Closing the window quits NearShare unless it is told to keep running. It asks once, after the first
+  transfer. Whoever used 1.1 and closed its window keeps the old behaviour.
 - While this computer is hidden it refuses connections, instead of only not announcing itself.
 - Dependencies: cryptography 51.0.1, zeroconf 0.154.1, protobuf 7.37.1.
 
 ### Added
 - Send with a QR code to a phone that does not show up: the phone scans it and receives, without
   being visible to others first. Each code is good for one device and two minutes.
+- An icon in the top bar (Ubuntu, KDE, Xfce, MATE, Cinnamon) that shows whether this computer is
+  visible, a running transfer or a waiting request, with a menu.
+- Stay visible for ten minutes or an hour instead of always.
 - When nobody is found for a while, the window says what is usually the matter.
 - Trusted devices: pair two computers with NearShare 1.2 once, by comparing the PIN on both, and
-  files between them are accepted without asking. Preferences lists them, to rename or remove. A
+  files between them are accepted without asking. A page lists them, to rename or remove. A
   device that only has the same name is asked about, with a warning. Phones cannot be trusted this
   way; the window and the README say why.
 - "Send with NearShare" in the right-click menu of Files, Nemo, Dolphin and Thunar with the `.deb`,
@@ -43,7 +53,8 @@ shared one version number since then; the Debian package keeps its own `~noble1`
 - Computers with long names did not appear on phones, and could not send to them. Android silently
   ignores names of more than 32 bytes; the old default, user@host, was often longer. Names are now
   shortened for others, at whole letters and words, and the default is the computer's own name.
-  Preferences shows the name as a phone will show it.
+  The settings show the name as a phone will show it.
+- The snap never showed a notification, and a second start did not bring up the running window.
 - Files with a colon or backslash in the name could not be sent to phones.
 - After joining another Wi-Fi network, or starting before there was one, NearShare could neither be
   found nor find anyone until it was restarted.

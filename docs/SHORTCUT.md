@@ -1,7 +1,6 @@
 # GNOME keyboard shortcut for visibility toggle
 
-NearShare has no system tray icon (GNOME doesn't provide one), so the
-fastest way to flip "visible to nearby devices" on or off is a keyboard
+The fastest way to flip "visible to nearby devices" on or off is a keyboard
 shortcut bound to `nearshare toggle`. It works whether the app is
 already running (it just flips visibility and fires a notification) or
 not (it starts the app for you) — see the CLI section of the README.

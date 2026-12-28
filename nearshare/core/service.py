@@ -10,6 +10,7 @@ running app:
     {"cmd": "on"} / {"cmd": "off"} / {"cmd": "toggle"}
     {"cmd": "peers"}                       -> {"peers": [...]}
     {"cmd": "look-again"}                  -> {"ok": true}
+    {"cmd": "show", "files": [...], "token": "..."}   -> {"ok": true}
     {"cmd": "send", "peer": "<instance>", "files": ["/path", ...]}
 
 What a stranger on the network can cause here is limited in three places:
@@ -135,6 +136,7 @@ class NearShareService:
         self.events_for: Callable[[str], Events] | None = None
         self._want_visible = False
         self._network_task: asyncio.Task | None = None
+        self.on_show: Callable[[list[str], str], None] | None = None
         self._watchers: list[Callable[[dict[str, Peer]], None]] = []
         self._session_ids = itertools.count(1)
         self.last_ble_activity: float = 0.0
@@ -396,6 +398,10 @@ class NearShareService:
 
         async def guarded(request) -> bool:
             if getattr(request, "trusted", None) is not None:
+                try:
+                    self.trust.touch(request.trusted.key)
+                except OSError as exc:
+                    log.warning("cannot note the last use: %s", exc)
                 if auto_accept is not None:
                     auto_accept(request)
                 return True
@@ -628,6 +634,14 @@ class NearShareService:
             else:
                 visible = await self.set_visible(cmd == "on")
             return {"visible": visible}
+        if cmd == "show":
+            # A second start: the running window comes up, with the files.
+            files = req.get("files", [])
+            if self.on_show is None or not isinstance(files, list) \
+                    or not all(isinstance(f, str) for f in files):
+                return {"error": "there is no window to show"}
+            self.on_show(files, str(req.get("token") or ""))
+            return {"ok": True}
         if cmd == "look-again":
             await self.look_again()
             return {"ok": True}

@@ -77,13 +77,18 @@ class Camera:
     def shoot(self, window: Gtk.Window, name: str, wait: int = 1100) -> None:
         spin(wait)
         width, height = window.get_width(), window.get_height()
-        snapshot = Gtk.Snapshot.new()
-        Gtk.WidgetPaintable.new(window).snapshot(snapshot, width, height)
+        node = None
+        while node is None:  # in the middle of an animation there is none
+            snapshot = Gtk.Snapshot.new()
+            Gtk.WidgetPaintable.new(window).snapshot(snapshot, width, height)
+            node = snapshot.to_node()
+            if node is None:
+                spin(10)
         renderer = Gsk.CairoRenderer.new()
         renderer.realize(None)
         path = self.out / f"{self.prefix}{name}.png"
         renderer.render_texture(
-            snapshot.to_node(),
+            node,
             Graphene.Rect().init(0, 0, width, height)).save_to_png(str(path))
         renderer.unrealize()
         print(f"{path} ({width}x{height})")
@@ -117,14 +122,15 @@ def main_window(app, camera: Camera, files: list[Path], width: int) -> None:
                   "application/pdf")])
     window.show_transfer_request("r", request, lambda _accepted: None)
     camera.shoot(window, "5-incoming")
-    dialog = window._requests["r"][2]
-    window._finish_request("r", True)
-    dialog.force_close()
+    window.answer("r", True)
     window.on_progress("r", 5_300_000, 8_320_000)
     camera.shoot(window, "6-transfers")
     window.on_transfer_complete("r", ravi.device_name, [files[0]])
     window.on_transfer_error(sending, pixel.device_name, "the connection was lost")
     camera.shoot(window, "7-done-and-failed")
+    window._offer_due = False
+    for key in list(window.card.moments):
+        window.card.drop(key)
     window._clear_finished()
     window.update_visibility(False)
     window.update_peers(peers(9))
@@ -134,13 +140,17 @@ def main_window(app, camera: Camera, files: list[Path], width: int) -> None:
     window.show_pair_request("p", PairRequest("meera@framework", "4821",
                                               ours=True), lambda _agreed: None)
     camera.shoot(window, "11-trust-a-computer")
-    window._questions.pop("p")[1].force_close()
+    window.answer("p", False)
     if not app.service.trust.devices():
         app.service.trust.add(b"\1" * 32, "meera@framework")
-    preferences = app_mod.PreferencesDialog(app)
-    preferences.present(window)
-    camera.shoot(window, "12-preferences")
-    preferences.force_close()
+    for number, tag in enumerate(("settings", "trusted", "setup", "direct"), 12):
+        window.nav.pop_to_tag("home")
+        window.open_page(tag)
+        camera.shoot(window, f"{number}-{tag}")
+    window.nav.pop_to_tag("home")
+    window.stage_files(files)
+    window._show_qr()
+    camera.shoot(window, "16-qr-code")
     window.destroy()
 
 

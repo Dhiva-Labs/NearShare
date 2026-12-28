@@ -281,10 +281,19 @@ as-is (see [Build](#build)) and no SVG rejection was actually observed.
 ## What the snap does beyond the plain package
 
 - **Start at login.** The `gui` app declares
-  `autostart: nearshare-autostart.desktop`. Turning on *Start at login* in
-  Preferences writes that file to `$SNAP_USER_DATA/.config/autostart/`,
+  `autostart: nearshare-autostart.desktop`. Turning on *Start when I log in* in
+  the settings writes that file to `$SNAP_USER_DATA/.config/autostart/`,
   and snapd's session agent then runs `nearshare.gui --background` at
   login. A confined snap cannot write `~/.config/autostart` itself.
+- **Notifications and the icon in the top bar.** A strict snap cannot own a
+  name on the session bus without a `dbus` slot, which needs a review by the
+  store. NearShare does without: it talks to `org.freedesktop.Notifications`
+  itself (`desktop` interface) and registers its StatusNotifierItem under the
+  connection's unique name with the object paths `/StatusNotifierItem` and
+  `/StatusNotifierItem/menu` (`desktop-legacy`). Both interfaces come with
+  the `gnome` extension and are connected by themselves. A second start finds
+  the running app through the control socket. Up to 1.1 the snap asked for a
+  bus name that GTK does not accept, so it never showed a notification.
 - **Compiled bytecode.** The image is read-only, so Python cannot write
   `__pycache__` at run time. The build compiles the app with
   `--invalidation-mode unchecked-hash`; without it every launch recompiled

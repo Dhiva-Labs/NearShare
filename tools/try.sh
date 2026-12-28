@@ -37,8 +37,8 @@ PY
 then
     echo "Another NearShare (or an earlier try) is already running and would get"
     echo "in the way. Open its window, choose Quit in the menu (or press Ctrl+Q),"
-    echo "then start this again. Closing the window is not enough: NearShare keeps"
-    echo "running so that it can receive."
+    echo "then start this again. Closing the window may not be enough: NearShare can"
+    echo "keep running so that it can receive."
     exit 1
 fi
 if pgrep -u "$(id -u)" -f '/snap/nearshare/.*nearshare' > /dev/null; then
@@ -65,7 +65,7 @@ fi
 
 echo "NearShare $("$here/bin/nearshare" --version | cut -d' ' -f2) from $here"
 echo "Received files: $received"
-echo "Leave \"Finish Setup\" alone while trying: it belongs to a real installation."
+echo "Leave \"Set Up Now\" and \"Start when I log in\" alone while trying: they belong to a real installation."
 
 # GSETTINGS_BACKEND: nothing here may change the desktop's own settings.
 export XDG_CONFIG_HOME="$data/config" XDG_DATA_HOME="$data/data"

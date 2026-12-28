@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 
 def _unavailable() -> str | None:
@@ -34,7 +35,7 @@ def _unavailable() -> str | None:
 
 SKIP = _unavailable()
 if SKIP is None:
-    from gi.repository import Gio, GLib, Gtk
+    from gi.repository import Adw, Gio, GLib, Gtk
 
     from nearshare.core.connection import Events, FileOffer, TransferRequest
     from nearshare.core.mdns import Peer
@@ -43,6 +44,7 @@ if SKIP is None:
     from nearshare.ui import app as app_mod, picker
     from nearshare.ui.nearby import identity
     from nearshare.ui.qrdialog import QrDialog
+    from tests.fake_desktop import Notifications
     from tests.test_hostile_peer import introduction
     from nearshare.core.trust import TrustStore
     from tests.test_payload_routing import FakeSender
@@ -91,60 +93,139 @@ async def answer(sender: "FakeSender") -> int:
     return (await sender.recv_sharing_frame()).v1.connection_response.status
 
 
+def find(widget, wanted):
+    child = widget.get_first_child()
+    while child is not None:
+        if wanted(child):
+            return child
+        if (found := find(child, wanted)) is not None:
+            return found
+        child = child.get_next_sibling()
+    return None
+
+
 def press(dialog, label: str) -> None:
-    def find(widget):
-        child = widget.get_first_child()
-        while child is not None:
-            if isinstance(child, Gtk.Button) and child.get_label() == label:
-                return child
-            if (found := find(child)) is not None:
-                return found
-            child = child.get_next_sibling()
-        return None
-
     pump(0.3)
-    find(dialog).emit("clicked")
+    find(dialog, lambda w: isinstance(w, Gtk.Button)
+         and w.get_label() == label).emit("clicked")
 
 
-def test_receive(app, outside: Outside) -> None:
+def card_button(window, label: str) -> "Gtk.Button":
+    wait_for(lambda: window.card.button(label) is not None)
+    return window.card.button(label)
+
+
+def click(window, label: str) -> None:
+    """Press a button on the card, once it works."""
+    wait_for(card_button(window, label).get_sensitive)
+    window.card.button(label).emit("clicked")
+
+
+def test_receive(app, outside: Outside, desk: "Notifications") -> None:
     port = app.service.port
     name = "Tom & Ana's <b>phone</b>"
     sender = outside.do(phone(port, name, "127.0.0.2"))
     pump(0.1)
     assert app.window is None, "a connection alone must not show anything"
     outside.do(sender.send_sharing_frame(introduction(files=[("a.txt", 5, 10)])))
-    wait_for(lambda: app.window is not None)
+    wait_for(lambda: desk.shown)
     window = app.window
-    wait_for(lambda: window._requests)
-    (session, (request, _set, dialog)), = window._requests.items()
-    assert request.device_name == name and request.pin == sender.pin
-    assert dialog.get_default_response() == "decline"
-    assert not dialog.get_response_enabled("accept"), \
-        "Accept must not work the moment the dialog appears"
-    wait_for(lambda: dialog.get_response_enabled("accept"))
+    assert not window.get_visible(), "nothing may jump in front"
+    (note,) = desk.shown.values()
+    assert note["title"] == f"{name} wants to send you 1 file (10\u00a0B)"
+    assert sender.pin in note["body"] and note["app"] == "NearShare"
+    assert note["urgency"] == 2 and note["expires"] == 0
+    assert [note["actions"][a] for a in ("yes", "no")] == ["Accept", "Decline"]
+    (session,) = window._questions
+    # The same question is in the window, and not to be accepted by accident.
+    app.show([])
+    assert window.card.current == session and window.card.get_reveal_child()
+    accept = card_button(window, "Accept")
+    assert not accept.get_sensitive(), \
+        "Accept must not work the moment it appears"
+    assert not window.get_focus() or \
+        not window.get_focus().is_ancestor(window.card), "took the keyboard"
+    assert not accept.has_css_class("default")
 
-    # Another program on the session bus guessing at the notification's
-    # action gets nowhere.
-    for guess in ("accept:1", f"accept:{session}", "accept:"):
-        app.activate_action("respond-transfer", GLib.Variant("s", guess))
-    pump(0.1)
-    assert window._requests
-    token = next(iter(window._answer_tokens))
-    app.activate_action("respond-transfer", GLib.Variant("s", f"accept:{token}"))
+    desk.press("yes")
     assert outside.do(answer(sender)) == wf.ConnectionResponseFrame.ACCEPT
     row = window._active[session]
     assert name in row.title_label.get_label()
-
+    window.set_visible(False)
     outside.do(sender.send_file_chunk(5, 10, 0, b"01234", "a.txt", False))
     wait_for(lambda: row.done == 5)
-    assert row.fraction == 0.5
+    # In the same place: progress, then the result.
+    moment = window.card.moments[session]
+    assert moment.title == "Receiving 1 file" and moment.fraction == 0.5
     outside.do(sender.send_file_chunk(5, 10, 5, b"56789", "a.txt", True))
     wait_for(lambda: row.finished)
     assert (app.service.download_dir / "a.txt").read_bytes() == b"0123456789"
+    moment = window.card.moments[session]
+    assert moment.title == "Saved in mine", moment.title
+    assert [b.label for b in moment.buttons] == ["_Open", "_Show in Files", "Done"]
+    wait_for(lambda: desk.shown)
+    (note,) = desk.shown.values()
+    assert note["title"] == "Saved in mine" and note["urgency"] == 1
+    assert "folder" in note["actions"]
+    desk.close(next(iter(desk.shown)))
+    app.show([])
+    click(window, "Done")
+    # Offered once, and off until somebody says so.
+    from nearshare.ui import prefs
+    assert prefs.keep_running() is None
+    wait_for(lambda: window.card.current == "background")
+    click(window, "Keep Running")
+    assert prefs.keep_running() is True
+    assert not window.card.moments and not window._offer_due
     assert row.open_button.get_visible() and row.folder_button.get_visible()
     window.toast(f"{name} & more")  # must not be taken for markup
     pump(0.2)
-    print("receive: asked, accepted from the notification, saved")
+    print("receive: notified, accepted there, progress and result in one place")
+
+
+def test_queue(app, outside: Outside, desk: "Notifications") -> None:
+    """Several at once come one after the other, in one card."""
+    window, senders = app.window, []
+    window.set_visible(False)
+    for i, source in enumerate(("127.0.0.21", "127.0.0.22", "127.0.0.23")):
+        sender = outside.do(phone(app.service.port, f"Phone {i}", source))
+        outside.do(sender.send_sharing_frame(introduction(files=[("q", 5, 10)])))
+        wait_for(lambda: len(window._questions) == i + 1)
+        senders.append(sender)
+    wait_for(lambda: len(desk.shown) == 3)
+    app.show([])
+    assert window.card._title.get_label().startswith("Phone 0 wants")
+    assert window.card._more.get_label() == "2 more waiting"
+    # The first one gives up: its question and its notification go.
+    outside.loop.call_soon_threadsafe(senders[0].writer.close)
+    wait_for(lambda: len(window._questions) == 2)
+    wait_for(lambda: not any(n["title"].startswith("Phone 0 wants")
+                             for n in desk.shown.values()))
+    assert window.card._title.get_label().startswith("Phone 1 wants")
+    click(window, "Decline")
+    assert outside.do(answer(senders[1])) == wf.ConnectionResponseFrame.REJECT
+    assert window.card._title.get_label().startswith("Phone 2 wants")
+    click(window, "Decline")
+    assert outside.do(answer(senders[2])) == wf.ConnectionResponseFrame.REJECT
+    wait_for(lambda: not desk.shown)
+    assert not window._questions and not window._active
+    for key in list(window.card.moments):
+        window.card.drop(key)
+    print("several requests: a queue, and withdrawn when the sender leaves")
+
+
+def test_quiet(app, outside: Outside, desk: "Notifications") -> None:
+    """Do Not Disturb: into the list, not over it."""
+    app.window.set_visible(False)
+    with mock.patch.object(app.notifier, "quiet", return_value=True):
+        sender = outside.do(phone(app.service.port, "Pixel", "127.0.0.24"))
+        outside.do(sender.send_sharing_frame(introduction(files=[("q", 5, 10)])))
+        wait_for(lambda: desk.shown)
+    assert next(iter(desk.shown.values()))["urgency"] == 1
+    desk.press("no")
+    assert outside.do(answer(sender)) == wf.ConnectionResponseFrame.REJECT
+    app.show([])
+    print("do not disturb: respected")
 
 
 def test_receive_stopped_by_sender(app, outside: Outside) -> None:
@@ -152,9 +233,9 @@ def test_receive_stopped_by_sender(app, outside: Outside) -> None:
     # Gave up before the answer.
     sender = outside.do(phone(app.service.port, "Pixel", "127.0.0.3"))
     outside.do(sender.send_sharing_frame(introduction(files=[("b", 5, 10)])))
-    wait_for(lambda: window._requests)
+    wait_for(lambda: window._questions)
     outside.loop.call_soon_threadsafe(sender.writer.close)
-    wait_for(lambda: not window._requests)
+    wait_for(lambda: not window._questions)
     assert not window._active
 
     # Cancelled half-way, while another device of the same name goes on.
@@ -162,9 +243,9 @@ def test_receive_stopped_by_sender(app, outside: Outside) -> None:
     for source in ("127.0.0.4", "127.0.0.5"):
         sender = outside.do(phone(app.service.port, "Pixel", source))
         outside.do(sender.send_sharing_frame(introduction(files=[("c", 5, 10)])))
-        wait_for(lambda: window._requests)
-        sessions.append(next(iter(window._requests)))
-        window.answer_request(next(iter(window._answer_tokens)), True)
+        wait_for(lambda: window._questions)
+        sessions.append(next(iter(window._questions)))
+        click(window, "Accept")
         assert outside.do(answer(sender)) == wf.ConnectionResponseFrame.ACCEPT
         senders.append(sender)
     first, second = (window._active[s] for s in sessions)
@@ -174,10 +255,14 @@ def test_receive_stopped_by_sender(app, outside: Outside) -> None:
     outside.do(senders[0].send_sharing_frame(cancel))
     wait_for(lambda: first.finished)
     assert "cancelled" in first.subtitle_label.get_label()
+    assert window.card.moments[sessions[0]].title == \
+        "Couldn't receive from Pixel"
     assert not second.finished
     outside.do(senders[1].send_file_chunk(5, 10, 0, b"0123456789", "c", True))
     wait_for(lambda: second.finished)
     assert second.paths and not window._active
+    for key in list(window.card.moments):
+        window.card.drop(key)
     print("receive: a cancelled one ends its own row and no other")
 
 
@@ -185,18 +270,94 @@ def test_text(app, outside: Outside) -> None:
     window = app.window
     sender = outside.do(phone(app.service.port, "Pixel", "127.0.0.6"))
     outside.do(sender.send_sharing_frame(introduction(texts=[("hi", 9)])))
-    wait_for(lambda: window._requests)
-    window.answer_request(next(iter(window._answer_tokens)), True)
+    wait_for(lambda: window._questions)
+    assert "a piece of text" in window.card._title.get_label()
+    click(window, "Accept")
     outside.do(answer(sender))
-    wait_for(lambda: window.get_visible_dialog() is None)
     outside.do(sender.send_bytes_payload(9, b"https://example.org/\0x"))
-    wait_for(lambda: window.get_visible_dialog() is not None)
-    dialog = window.get_visible_dialog()
-    assert dialog.has_response("copy") and dialog.has_response("open")
-    pump(0.3)  # libadwaita 1.5 cannot close what is just opening
-    dialog.force_close()
-    wait_for(lambda: window.get_visible_dialog() is None)
+    wait_for(lambda: window.card.moments)
+    assert window.card._text.get_label() == "https://example.org/x"
+    assert card_button(window, "Open Link")
+    click(window, "Copy")
+    assert not window.card.moments
     print("text: shown, NUL and all, with Copy and Open Link")
+
+
+def test_pages(app, outside: Outside) -> None:
+    """Settings are part of the window, and what goes on stays in view."""
+    from nearshare.ui import prefs
+    window = app.window
+    window.set_default_size(500, 700)
+    pump(0.3)
+    window.edit_name()
+    page = window.pages["settings"]
+    wait_for(lambda: page.name_row.is_ancestor(window))
+    assert window.away and window.get_visible_dialog() is None
+    page.name_row.set_text("x" * 40)
+    pump(0.1)
+    assert page.name_row.get_text() == "x" * 32
+    page.name_row.set_text("Desk & <chair>")
+    assert page.preview.get_label() == "Desk & <chair>"
+    page.apply_name()
+    wait_for(lambda: app.service.device_name == "Desk & <chair>")
+    wait_for(lambda: "Desk" in window.visibility_row.get_subtitle())
+    page.name_row.set_text("")
+    page.apply_name()
+    assert prefs.device_name() is None and page.name_row.get_text()
+
+    # Visible: one thing, wherever it is switched.
+    page.visible_row.set_active(False)
+    wait_for(lambda: not app.service.visible)
+    assert not window.visibility_row.get_active()
+    page.duration_row.set_selected(1)
+    assert prefs.visible_minutes() == 10 and not app._hide_timer
+    window.visibility_row.set_active(True)
+    wait_for(lambda: app.service.visible and app._hide_timer)
+    wait_for(page.visible_row.get_active)
+    page.duration_row.set_selected(0)
+    assert not app._hide_timer
+
+    folder = TMP / "elsewhere"
+    folder.mkdir()
+    page.use_folder(folder)
+    assert app.service.download_dir == folder == prefs.download_dir()
+    page.use_folder(Path("/proc"))
+    assert app.service.download_dir == folder
+    assert page.keep_row.get_active() and page.login_row.get_sensitive()
+    page.login_row.set_active(True)
+    assert app.starts_at_login()
+    page.keep_row.set_active(False)
+    assert not app.starts_at_login() and not prefs.keep_running()
+    app._in_background = True  # as this test started it
+    page.keep_row.set_active(True)
+
+    # A request comes up on this page as on any other.
+    sender = outside.do(phone(app.service.port, "Pixel", "127.0.0.31"))
+    outside.do(sender.send_sharing_frame(introduction(files=[("d", 5, 10)])))
+    wait_for(lambda: window._questions)
+    pump(0.5)
+    assert window.away and card_button(window, "Decline").get_mapped()
+    click(window, "Decline")
+    outside.do(answer(sender))
+
+    # Two steps in, two steps back; never the same page twice.
+    window.open_page("trusted")
+    window.open_page("settings")
+    assert window.nav.get_visible_page() is page
+    for tag in ("setup", "direct", "trusted", "settings"):
+        window.open_page(tag)
+    window.nav.pop()
+    assert not window.away
+    window._show_shortcuts()
+    app._show_about()
+    pump(0.5)
+    help_window = next(w for w in Gtk.Window.list_toplevels()
+                       if isinstance(w, Gtk.ShortcutsWindow))
+    assert help_window.get_mapped()
+    help_window.destroy()
+    window.get_visible_dialog().force_close()
+    pump(0.4)
+    print("pages: applied at once, requests stay in view, back leads back")
 
 
 def test_send(app, outside: Outside) -> None:
@@ -346,88 +507,92 @@ def test_qr_code(app, outside: Outside) -> None:
     print("QR code: scanned and sent, two answers refused, closed")
 
 
-def test_trusted_device(app, outside: Outside) -> None:
+def test_trusted_device(app, outside: Outside, desk: "Notifications") -> None:
     window, port = app.window, app.service.port
     laptop = Laptop("Asha's laptop")
-    sent = []
-    app.send_notification = lambda _id, n: sent.append(n)
-    try:
-        # Pairing: the dialog shows the PIN and does not agree by itself.
-        task = asyncio.run_coroutine_threadsafe(
-            laptop.connect(port, pair=True, peer="desk"), outside.loop)
-        wait_for(lambda: window._questions)
-        (_set, dialog), = window._questions.values()
-        assert dialog.get_default_response() == "no"
-        assert not dialog.get_response_enabled("yes")
-        wait_for(lambda: dialog.get_response_enabled("yes"))
-        pin = "".join(d.get_label() for d in dialog.get_extra_child()._digits)
-        assert pin == laptop.pins[0]
-        press(dialog, "Same PIN, Trust It")
-        wait_for(task.done)
-        wait_for(lambda: app.service.trust.devices())
+    page = window.pages["trusted"]
+    window.open_page("trusted")
+    assert page._rows[0].get_title() == "Nobody yet"
+    # Pairing: the card shows the PIN and does not agree by itself.
+    task = asyncio.run_coroutine_threadsafe(
+        laptop.connect(port, pair=True, peer="desk"), outside.loop)
+    wait_for(lambda: window._questions)
+    assert not card_button(window, "Trust").get_sensitive()
+    pin = "".join(d.get_label() for d in window.card._pin._digits)
+    assert pin == laptop.pins[0]
+    click(window, "Trust")
+    wait_for(task.done)
+    wait_for(lambda: app.service.trust.devices())
+    wait_for(lambda: page._rows[0].get_title().startswith("Asha"))
+    click(window, "Done")
 
-        # No question from now on; a row and a notification instead.
-        path = TMP / "trusted.txt"
-        path.write_text("hello")
-        assert outside.do(laptop.connect(port, [path])), laptop.errors
-        wait_for(lambda: window._completed)
-        assert not window._requests and not window._questions
-        assert window._completed[-1].paths[0].read_text() == "hello"
-        wait_for(lambda: sent)
-        window._clear_finished()
+    # No question from now on; the result and a notification instead.
+    window.set_visible(False)
+    path = TMP / "trusted.txt"
+    path.write_text("hello")
+    assert outside.do(laptop.connect(port, [path])), laptop.errors
+    wait_for(lambda: window._completed and window._completed[-1].paths)
+    assert not window._questions
+    assert window._completed[-1].paths[0].read_text() == "hello"
+    wait_for(lambda: desk.shown)
+    assert next(iter(desk.shown.values()))["title"].startswith("Saved in")
+    assert app.service.trust.devices()[0].last_used
+    app.show([])
+    window._clear_finished()
+    for key in list(window.card.moments):
+        window.card.drop(key)
 
-        # In Preferences it can be renamed and removed.
-        dialog = app_mod.PreferencesDialog(app)
-        dialog.present(window)
-        pump(0.3)
-        row = dialog._trusted_rows[0]
-        assert row.get_text() == "Asha's laptop"
-        row.set_text("Asha")
-        row.emit("apply")
-        assert app.service.trust.devices()[0].label == "Asha"
+    # On its page it can be renamed and removed.
+    page.refresh()
+    expander = page._rows[0]
+    entry = find(expander, lambda w: isinstance(w, Adw.EntryRow))
+    entry.set_text("Asha")
+    entry.emit("entry-activated")
+    assert app.service.trust.devices()[0].label == "Asha"
+    assert expander.get_title() == "Asha"
+    window.nav.pop_to_tag("home")
 
-        # Somebody else with that name: a warning before anything is sent.
-        async def impostor() -> NearShareService:
-            mine = os.environ["XDG_RUNTIME_DIR"]
-            os.environ["XDG_RUNTIME_DIR"] = tempfile.mkdtemp(prefix="ns-peer-")
-            try:
-                fake = NearShareService("Asha", TMP / "impostor", Events())
-                fake.trust = TrustStore(TMP / "impostor.json")
-                fake.accept_while_hidden = True
-                await fake.start(visible=False)
-            finally:
-                os.environ["XDG_RUNTIME_DIR"] = mine
-            return fake
+    # Somebody else with that name: a warning before anything is sent.
+    async def impostor() -> NearShareService:
+        mine = os.environ["XDG_RUNTIME_DIR"]
+        os.environ["XDG_RUNTIME_DIR"] = tempfile.mkdtemp(prefix="ns-peer-")
+        try:
+            fake = NearShareService("Asha", TMP / "impostor", Events())
+            fake.trust = TrustStore(TMP / "impostor.json")
+            fake.accept_while_hidden = True
+            await fake.start(visible=False)
+        finally:
+            os.environ["XDG_RUNTIME_DIR"] = mine
+        return fake
 
-        fake = outside.do(impostor())
-        window._start_send(Peer("i", "", "Asha", 3, "127.0.0.1", fake.port),
-                           [path])
-        (transfer,) = window._active.values()
-        wait_for(lambda: window._questions)
-        (_set, question), = window._questions.values()
-        press(question, "Cancel")
-        wait_for(lambda: transfer.finished)
-        assert "nothing was sent" in transfer.subtitle_label.get_label()
-        outside.do(fake.stop())
-        window._clear_finished()
+    fake = outside.do(impostor())
+    window._start_send(Peer("i", "", "Asha", 3, "127.0.0.1", fake.port), [path])
+    (transfer,) = window._active.values()
+    wait_for(lambda: window._questions)
+    assert "could not prove" in window.card._detail.get_label()
+    click(window, "Cancel")
+    wait_for(lambda: transfer.finished)
+    assert "nothing was sent" in transfer.subtitle_label.get_label()
+    outside.do(fake.stop())
+    window._clear_finished()
+    for key in list(window.card.moments):
+        window.card.drop(key)
 
-        remove = dialog._trusted_rows[0]
-        app.service.trust.remove(app.service.trust.devices()[0].key)
-        dialog._show_trusted()
-        assert remove not in dialog._trusted_rows
-        assert len(dialog._trusted_rows) == 1  # "Why not phones?"
-        dialog.force_close()
-    finally:
-        del app.send_notification
+    window.open_page("trusted")
+    page.refresh()
+    find(page._rows[0], lambda w: isinstance(w, Gtk.Button)
+         and w.get_label() == "Stop Trusting").emit("clicked")
+    assert not app.service.trust.devices()
+    assert page._rows[0].get_title() == "Nobody yet"
+    window.nav.pop_to_tag("home")
     # Phones: an explanation instead of a promise.
     window.update_peers({"p": Peer("p", "", "Pixel", 1, "127.0.0.1", 1)})
     window._trust_device("p")
-    wait_for(lambda: window.get_visible_dialog() is not None)
     assert not window._pairing
-    pump(0.3)
-    window.get_visible_dialog().force_close()
-    pump(0.4)
+    assert window.nav.get_visible_page() is page
+    window.nav.pop_to_tag("home")
     window.update_peers({})
+    pump(0.4)
     print("trusted device: paired, accepted unasked, renamed, copied, removed")
 
 
@@ -465,8 +630,9 @@ def test_nothing_piles_up(app) -> None:
         session = f"round-{number}"
         request = TransferRequest("Pixel", "1234", [FileOffer(1, "a", 1, "")])
         window.show_transfer_request(session, request, lambda _yes: None)
-        window.answer_request(next(iter(window._answer_tokens)), True)
+        window.answer(session, True)
         window.on_transfer_complete(session, "Pixel", [TMP / "one.txt"])
+        window.card.drop(session)
         window._clear_finished()
         window.update_peers({})
 
@@ -497,23 +663,37 @@ def test_second_start(app) -> None:
     window.set_visible(False)
     wait_for(lambda: hidden.poll() is not None, 30)
     assert hidden.returncode == 0 and not window.get_visible()
+    # The snap has no name on the bus; the control socket does the same.
+    snap = {**os.environ, "SNAP": "/snap/nearshare/x1"}
+    for extra, shown in (["--background"], False), ([str(TMP / "one.txt")], True):
+        other = subprocess.Popen([sys.executable, "-m", "nearshare", *extra],
+                                 env=snap)
+        wait_for(lambda: other.poll() is not None, 30)
+        pump(0.2)
+        assert other.returncode == 0 and window.get_visible() is shown
+    assert window._staged == [TMP / "one.txt"]
+    window._set_staged([])
+    window.set_visible(False)
     print("second start: passes its files on, and --background stays quiet")
 
 
-def test_hidden_window_and_quit(app, outside: Outside) -> None:
+def test_hidden_window_and_quit(app, outside: Outside,
+                                desk: "Notifications") -> None:
     window = app.window
     assert not window.get_visible()
     sender = outside.do(phone(app.service.port, "Pixel", "127.0.0.8"))
     outside.do(sender.send_sharing_frame(introduction(files=[("d", 5, 10)])))
-    wait_for(lambda: window._requests)
-    assert window.get_visible(), "the PIN has to be on screen"
+    wait_for(lambda: desk.shown and window._questions)
+    assert not window.get_visible()
     socket_path = Path(os.environ["XDG_RUNTIME_DIR"]) / "nearshare.sock"
     assert socket_path.exists()
     started = time.monotonic()
     app.do_shutdown()
     took = time.monotonic() - started
     assert took < 4 and not socket_path.exists(), took
-    print("hidden window: comes up for a request; quitting then is quick")
+    pump(1)
+    assert not desk.shown, (desk.shown, app.notifier._ids)
+    print("hidden window: stays hidden for a request; quitting is quick")
 
 
 def test_send_window() -> None:
@@ -565,28 +745,32 @@ def main() -> int:
     sys.excepthook = lambda *error: (problems.append(error),
                                      sys.__excepthook__(*error))
     test_open_only_what_is_harmless()
+    desk = Notifications()
     app = app_mod.NearShareApplication()
     app.register(None)
     app.service.download_dir = TMP / "mine"
     app.service.accept_while_hidden = True
     # Started hidden: no window until something needs one.
-    app._start_hidden = True
+    app._start_hidden = app._in_background = True
     app.activate()
     assert app.window is None
     wait_for(lambda: app.service.browser.active and app.service.port)
     outside = Outside()
-    test_receive(app, outside)
+    test_receive(app, outside, desk)
+    test_queue(app, outside, desk)
+    test_quiet(app, outside, desk)
     test_receive_stopped_by_sender(app, outside)
     test_text(app, outside)
+    test_pages(app, outside)
     test_send(app, outside)
     test_qr_code(app, outside)
-    test_trusted_device(app, outside)
+    test_trusted_device(app, outside, desk)
     test_many_devices_and_sizes(app)
     test_nothing_piles_up(app)
     test_send_window()
     test_second_start(app)
     assert isinstance(app.window, Gtk.Window)
-    test_hidden_window_and_quit(app, outside)
+    test_hidden_window_and_quit(app, outside, desk)
     assert not problems, problems
     print("\nWINDOW TESTS PASSED")
     sys.stdout.flush()

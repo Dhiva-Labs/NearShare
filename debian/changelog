@@ -9,6 +9,10 @@ nearshare (1.2.0~noble1) noble; urgency=medium
   * New main window with the nearby devices around this computer; files can
     be pasted, opened with NearShare, and sent again after a failure.
   * Trust another computer with NearShare 1.2 after comparing the PIN once.
+  * Requests appear in the window or as one notification instead of a
+    dialog; settings are pages of the window; an icon in the top bar while
+    NearShare keeps running in the background, which is now a setting.
+  * Send to a phone with a QR code.
   * The window adapts to every tile; one entry in the app grid.
   * Follow the computer to another network without a restart; receive files
     with long names in any script; report every failed transfer.

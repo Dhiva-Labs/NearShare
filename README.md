@@ -434,10 +434,11 @@ from its name, so you recognise it; the PIN is what proves who it is.
   device. The PIN appears while the other person decides, then a ring around
   the device shows the progress. A transfer can be cancelled, and tried
   again if it failed.
-- **Receive**: an incoming transfer raises a dialog with the PIN and a
-  notification with Accept and Decline buttons, so it can be answered
-  without finding the window. Received files can be opened, shown in Files,
-  or dragged out of the list.
+- **Receive**: a request shows who wants to send what, and the PIN, at the
+  bottom of the window, whatever page is open. If the window is closed or
+  behind another one it does not jump up: a notification has the same text
+  with Accept and Decline. After Accept the same place shows the progress and
+  then Open and Show in Files. Several requests come one after the other.
 - **QR code**: with files ready, **Show QR Code**, scan it with the phone's
   camera and open the link. The phone need not be visible or have Bluetooth
   on, but it has to be on the same Wi-Fi. The other way round there is
@@ -445,12 +446,29 @@ from its name, so you recognise it; the PIN is what proves who it is.
   itself.
 - **Nobody there?** Look Again (F5) starts the search over.
 - **Trust another computer**: see [Trusted devices](#trusted-devices).
-- **Preferences** (Ctrl+,): the name other devices see, where received
-  files are saved, and Start at login.
+- **Settings** (the gear, or Ctrl+,) are pages of the window: the name other
+  devices see, for how long to stay visible, where received files are saved,
+  trusted devices, and running in the background. Changes apply at once.
 
-Closing the window keeps NearShare running so it can still receive; quit
-from the menu or with Ctrl+Q. `nearshare gui --background` starts it
-without showing the window, which is what Start at login uses.
+### In the background
+
+Closing the window quits NearShare unless **Settings → Keep running in the
+background** is on; NearShare asks once, after the first transfer. **Start
+when I log in** is right below it. While it runs in the background:
+
+- Ubuntu, KDE, Xfce, MATE and Cinnamon show an icon in the top bar or tray:
+  visible, hidden, sharing, or somebody waiting for an answer. Its menu
+  switches visibility, sends files, and quits. In Ubuntu a click opens the menu
+  and a double click the window.
+- Plain GNOME, for example in Fedora, has no place for icons. The Flatpak is
+  listed there under Background Apps in the quick settings; the other
+  packages are not, because GNOME lists only sandboxed apps. Open NearShare
+  again to see or quit it, or use the AppIndicator extension.
+
+Notifications: GNOME keeps a request on screen until it is answered or
+withdrawn, except with Do Not Disturb, when it waits in the list. KDE does
+the same with its own setting. Desktops whose notifications have no buttons
+show the text; click it to open the window.
 
 ### Trusted devices
 
@@ -466,7 +484,7 @@ Both show a PIN; if it is the same, agree on both. From then on:
   before anything is received or sent.
 
 Trust is off until you do this, works per device, and can be taken back in
-**Preferences → Trusted devices**. Both computers need NearShare 1.2.
+**Trusted Devices** in the menu. Both computers need NearShare 1.2.
 
 **Why not phones?** Quick Share gives a phone no lasting proof of who it is
 that NearShare could check. It has one for devices of the same Google account

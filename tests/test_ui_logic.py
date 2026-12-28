@@ -54,14 +54,14 @@ def test_prefs(tmp: Path) -> None:
     with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(tmp / "cfg")}):
         assert prefs.device_name() is None
         assert prefs.download_dir() is None
-        assert not prefs.has_seen_background_explainer()
+        assert prefs.keep_running() is None
         assert not prefs.setup_dismissed()
 
         prefs.set_device_name("  Study laptop ")
-        prefs.mark_background_explainer_seen()
+        prefs.set_keep_running(True)
         prefs.set_setup_dismissed(True)
         assert prefs.device_name() == "Study laptop"
-        assert prefs.has_seen_background_explainer(), "one setting must not erase another"
+        assert prefs.keep_running(), "one setting must not erase another"
         assert prefs.setup_dismissed()
 
         prefs.set_device_name("   ")
@@ -91,11 +91,10 @@ def test_prefs(tmp: Path) -> None:
 def test_autostart(tmp: Path) -> None:
     env = {"XDG_CONFIG_HOME": str(tmp / "xdg")}
     with mock.patch.dict(os.environ, env), \
-            mock.patch.object(autostart, "_in_snap", return_value=False), \
-            mock.patch.object(autostart, "_in_flatpak", return_value=False):
+            mock.patch.object(autostart, "_in_snap", return_value=False):
         path = autostart.entry_path()
         assert path == tmp / "xdg" / "autostart" / "dev.dhivalabs.nearshare.desktop"
-        assert autostart.supported() and not autostart.enabled()
+        assert not autostart.enabled()
         autostart.set_enabled(True)
         text = path.read_text()
         assert autostart.enabled()
@@ -105,8 +104,7 @@ def test_autostart(tmp: Path) -> None:
         assert not autostart.enabled()
 
     snap_env = {"SNAP": "/snap/nearshare/1", "SNAP_USER_DATA": str(tmp / "snapdata")}
-    with mock.patch.dict(os.environ, snap_env), \
-            mock.patch.object(autostart, "_in_flatpak", return_value=False):
+    with mock.patch.dict(os.environ, snap_env):
         path = autostart.entry_path()
         # The name must match `autostart:` in snap/snapcraft.yaml, or
         # snapd never runs it.
@@ -117,8 +115,6 @@ def test_autostart(tmp: Path) -> None:
         autostart.set_enabled(True)
         assert "Exec=nearshare.gui --background\n" in path.read_text()
 
-    with mock.patch.object(autostart, "_in_flatpak", return_value=True):
-        assert not autostart.supported()
     print("autostart: OK")
 
 

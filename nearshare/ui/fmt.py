@@ -3,6 +3,7 @@ send picker. No GTK imports, so it can be tested without a display."""
 
 from __future__ import annotations
 
+import mimetypes
 from pathlib import Path
 
 # wire_format.proto's device types as they arrive in the mDNS record.
@@ -54,6 +55,14 @@ def human_duration(seconds: float) -> str:
 
 def count_files(count: int) -> str:
     return f"{count} file" if count == 1 else f"{count} files"
+
+
+def describe_contents(names: list[str]) -> str:
+    """"3 photos", "1 video", "4 files": what somebody would call it."""
+    kinds = {(mimetypes.guess_type(n)[0] or "").split("/")[0] for n in names}
+    noun = {"image": "photo", "video": "video"}.get(
+        kinds.pop() if len(kinds) == 1 else "", "file")
+    return f"{len(names)} {noun}{'' if len(names) == 1 else 's'}"
 
 
 def describe_files(paths: list[Path]) -> str:

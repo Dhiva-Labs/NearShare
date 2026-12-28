@@ -37,7 +37,7 @@ import os
 import secrets
 import threading
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
@@ -68,6 +68,7 @@ class TrustedDevice:
     name: str   # what it called itself when it was paired
     label: str  # what the person here calls it
     added: int  # Unix time
+    last_used: int = 0
 
 
 def _message(purpose: bytes, role: bytes, auth_string: bytes,
@@ -178,9 +179,16 @@ class TrustStore:
         with _lock:
             private, devices = self._load()
             if private is not None:
-                self._save(private, [
-                    TrustedDevice(d.key, d.name, label, d.added)
-                    if d.key == key else d for d in devices])
+                self._save(private, [replace(d, label=label)
+                                     if d.key == key else d for d in devices])
+
+    def touch(self, key: str) -> None:
+        """It has just been accepted without a question."""
+        with _lock:
+            private, devices = self._load()
+            if private is not None:
+                self._save(private, [replace(d, last_used=int(time.time()))
+                                     if d.key == key else d for d in devices])
 
     def remove(self, key: str) -> None:
         with _lock:

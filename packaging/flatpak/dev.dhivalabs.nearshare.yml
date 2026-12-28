@@ -26,6 +26,9 @@ finish-args:
   # The BLE trigger advertisement goes through BlueZ on the system bus
   # (org.bluez.LEAdvertisingManager1); no raw Bluetooth sockets are used.
   - --system-talk-name=org.bluez
+  # Accept and Decline on the notification, and the icon in the top bar.
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.kde.StatusNotifierWatcher
   # Received files are saved to ~/Downloads.
   - --filesystem=xdg-download
 modules:
@@ -100,4 +103,5 @@ modules:
       # extension) drive the app from outside, which a sandbox does not offer.
       - install -Dm644 tree/usr/share/applications/dev.dhivalabs.nearshare.desktop /app/share/applications/dev.dhivalabs.nearshare.desktop
       - install -Dm644 tree/usr/share/icons/hicolor/scalable/apps/dev.dhivalabs.nearshare.svg /app/share/icons/hicolor/scalable/apps/dev.dhivalabs.nearshare.svg
+      - install -Dm644 -t /app/share/icons/hicolor/symbolic/apps tree/usr/share/nearshare/nearshare/ui/icons/*.svg
       - install -Dm644 dev.dhivalabs.nearshare.metainfo.xml /app/share/metainfo/dev.dhivalabs.nearshare.metainfo.xml

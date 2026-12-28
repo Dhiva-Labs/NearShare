@@ -296,6 +296,7 @@ class TransferRequest:
     # The trusted device that proved, in this session, that it is the
     # sender (see trust.py). Never set because of a name or an address.
     trusted: TrustedDevice | None = None
+    device_type: int = 0
     # A trusted device goes by the sender's name, but there was no proof.
     unproven_name: bool = False
 
@@ -652,6 +653,7 @@ class InboundConnection(_ConnectionBase):
         # with one name does not count up from 1 for each of them.
         self._copy_numbers: dict[str, int] = {}
         self._pairing = False
+        self.peer_type = 0
 
     @property
     def host(self) -> str:
@@ -694,7 +696,7 @@ class InboundConnection(_ConnectionBase):
         frame.ParseFromString(raw)
         if frame.v1.type != ow.V1Frame.CONNECTION_REQUEST:
             raise HandshakeError("expected CONNECTION_REQUEST")
-        self.peer_name, _ = parse_endpoint_info(
+        self.peer_name, self.peer_type = parse_endpoint_info(
             frame.v1.connection_request.endpoint_info)
         # 2. UKEY2: client init -> server init -> client finish.
         server = Ukey2Server()
@@ -762,6 +764,7 @@ class InboundConnection(_ConnectionBase):
                           if texts else None) or None,
             host=self.host,
             trusted=self.trusted,
+            device_type=self.peer_type,
             unproven_name=(self.trust is not None and self.trusted is None and
                            self.trust.claimed_by(self.peer_name) is not None),
         )

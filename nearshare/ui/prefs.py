@@ -61,12 +61,28 @@ def put(key: str, value: Any) -> None:
     _save(state)
 
 
-def has_seen_background_explainer() -> bool:
-    return bool(get("seen_background_explainer"))
+def keep_running() -> bool | None:
+    """Whether to go on after the window is closed; None if the person has
+    not been asked yet. Up to 1.1 NearShare always did, and said so when
+    the window was closed for the first time: who has seen that keeps it."""
+    value = get("keep_running")
+    if isinstance(value, bool):
+        return value
+    return True if get("seen_background_explainer") else None
 
 
-def mark_background_explainer_seen() -> None:
-    put("seen_background_explainer", True)
+def set_keep_running(keep: bool) -> None:
+    put("keep_running", keep)
+
+
+def visible_minutes() -> int:
+    """How long to stay visible after being switched on; 0 for always."""
+    value = get("visible_minutes")
+    return value if isinstance(value, int) and 0 < value <= 24 * 60 else 0
+
+
+def set_visible_minutes(minutes: int) -> None:
+    put("visible_minutes", minutes or None)
 
 
 def device_name() -> str | None:

@@ -28,10 +28,15 @@ flatpak run dev.dhivalabs.nearshare
 - `--system-talk-name=org.bluez`: the BLE trigger advertisement through
   BlueZ's D-Bus API. No raw Bluetooth sockets are used, so `--allow=bluetooth`
   is not needed.
+- `--talk-name=org.freedesktop.Notifications`: requests with Accept and
+  Decline that can be changed and withdrawn. `--talk-name=
+  org.kde.StatusNotifierWatcher`: the icon in the top bar, where there is
+  one. Running in the background and starting at login are asked for through
+  the background portal, which needs no permission here.
 - `--filesystem=xdg-download`: received files go to `~/Downloads`. Files to
   send are picked with the file chooser portal.
 - Not in the Flatpak: **Direct mode** (it runs the host's `nmcli`, which the
-  sandbox cannot reach; the app reports it as unavailable) and `nearshare
+  sandbox cannot reach; the app does not offer it) and `nearshare
   install` (desktop integration is the Flatpak's own). Use the `.deb`,
   `.rpm`, Arch package or snap for Direct mode.
 - "Send with NearShare" in the right-click menu: the sandbox cannot add it,

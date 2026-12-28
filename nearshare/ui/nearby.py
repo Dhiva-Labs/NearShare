@@ -320,6 +320,7 @@ class DeviceButton(Gtk.Button):
         model = Gio.Menu()
         model.append("Send Files…", "device.send")
         model.append("Trust This Device…", "device.trust")
+        model.append("Trusted Devices", "app.trusted")
         menu = Gtk.PopoverMenu.new_from_model(model)
 
         def show(*_args) -> bool:
@@ -411,9 +412,10 @@ class Tray(Gtk.Stack):
         line = Gtk.Box(spacing=10)
         line.append(Gtk.Image.new_from_icon_name("list-add-symbolic"))
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        text.append(Gtk.Label(label="Drop files here", xalign=0,
+        text.append(Gtk.Label(label="Drop files here", xalign=0, wrap=True,
                               css_classes=["heading"]))
         text.append(Gtk.Label(label="or click to choose them", xalign=0,
+                              wrap=True,
                               css_classes=["caption", "dim-label"]))
         line.append(text)
         empty.set_child(line)
@@ -607,6 +609,10 @@ class NearbyField(Gtk.Box):
         viewport = max([int(scroller.get_vadjustment().get_page_size()) - reserved()
                         for scroller, reserved in self._scrollers
                         if self.is_ancestor(scroller)] or [0])
+        # Where the picture fills the pane it keeps that height while
+        # something else takes room below, so that nothing in it moves.
+        self.set_size_request(
+            -1, viewport if self.get_vexpand() and viewport > 0 else -1)
         for size in ((96, 80, BADGE_SIZE) if width >= 520 else (BADGE_SIZE,)):
             self._set_look(False, size)
             if viewport == 0 or self._total_height(width) <= viewport:
@@ -676,9 +682,12 @@ class NearbyField(Gtk.Box):
     def _total_height(self, width: int) -> int:
         # Room for the tallest thing the tray shows, so that the devices do
         # not move under the pointer when it changes.
-        tray = max(self._measured(child, width)[1]
+        return (self._upper_height(width) + self.GAP + self._tray_room(width)
+                + 2 * self.MARGIN)
+
+    def _tray_room(self, width: int) -> int:
+        return max(self._measured(child, width)[1]
                    for child in self._tray_pages())
-        return self._upper_height(width) + self.GAP + tray + 2 * self.MARGIN
 
     def do_get_request_mode(self) -> Gtk.SizeRequestMode:
         return Gtk.SizeRequestMode.HEIGHT_FOR_WIDTH
@@ -718,7 +727,10 @@ class NearbyField(Gtk.Box):
             tray_y, top = self.MARGIN, self.MARGIN + tray_height + self.GAP
         else:
             tray_y = height - tray_height - self.MARGIN
-            spare = tray_y - self.GAP - self.MARGIN - upper
+            # From the tallest the tray can be, so that no device moves when
+            # the tray shows something else.
+            spare = (height - self._tray_room(width) - self.GAP
+                     - 2 * self.MARGIN - upper)
             top = self.MARGIN + max(0, spare) // 2
         self._place(self.tray, (width - tray_width) / 2, tray_y,
                     tray_width, tray_height)
@@ -802,8 +814,9 @@ class DeviceList:
 
 
 HINTS = (
-    "Both on the same Wi-Fi? If that Wi-Fi has no internet, a phone may "
-    "quietly use mobile data instead.",
+    # With hyphens that do not break the line.
+    "Both on the same Wi\u2011Fi? If it has no internet, a phone may quietly "
+    "use mobile data instead.",
     "Quick Share open on the phone to receive, and visible to everyone? "
     "While the phone shows its own share screen, it cannot be found.",
     "Bluetooth on?",
@@ -811,12 +824,15 @@ HINTS = (
 
 
 def empty_state(on_look_again: Callable[[], None],
-                on_qr: Callable[[], None]) -> tuple[Gtk.Widget, Callable]:
+                on_qr: Callable[[], None],
+                on_direct: Callable[[], None] | None = None,
+                ) -> tuple[Gtk.Widget, Callable]:
     """The text shown while no device is there, and a function that says
     whether the search has only just begun. Once it has gone on for a
     while: what is usually the matter, and the QR code as another way."""
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
-                  valign=Gtk.Align.START, margin_start=12, margin_end=12)
+                  valign=Gtk.Align.START, margin_start=12, margin_end=12,
+                  css_classes=["empty-state"])
     title = Gtk.Label(css_classes=["title-4"], wrap=True,
                       justify=Gtk.Justification.CENTER)
     text = Gtk.Label(
@@ -833,7 +849,10 @@ def empty_state(on_look_again: Callable[[], None],
         hints.append(line)
     buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
                       halign=Gtk.Align.CENTER, margin_top=4)
-    for label, run in (("Show QR Code", on_qr), ("Look Again", on_look_again)):
+    for label, run in (("Show QR Code", on_qr), ("Look Again", on_look_again),
+                       ("No Shared Wi-Fi", on_direct)):
+        if run is None:
+            continue
         button = Gtk.Button(label=label)
         button.connect("clicked", lambda _b, run=run: run())
         buttons.append(button)
