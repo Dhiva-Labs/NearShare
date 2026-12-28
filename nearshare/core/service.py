@@ -37,7 +37,8 @@ from .connection import (MAX_DEVICE_NAME_CHARS, Events, InboundConnection,
                          OutboundConnection, announced_name, clean_text,
                          describe_error,
                          random_endpoint_id)
-from .mdns import Advertiser, Browser, Peer, _local_addresses
+from .mdns import (Advertiser, Browser, Peer, _interfaces, _local_addresses,
+                   loopback_only)
 from .qr import SETTLE_SECONDS, VALID_SECONDS, QrError, QrInvitation
 from .trust import TrustStore
 
@@ -167,7 +168,8 @@ class NearShareService:
         # First of all: the control socket is what says "already running".
         await self._start_control_socket()
         self._server = await asyncio.start_server(
-            self._handle_inbound, host="0.0.0.0", port=0)
+            self._handle_inbound, port=0,
+            host="127.0.0.1" if loopback_only() else "0.0.0.0")
         self.port = self._server.sockets[0].getsockname()[1]
         log.info("receive server on port %d", self.port)
 
@@ -195,10 +197,10 @@ class NearShareService:
         another Wi-Fi network both were stale: the computer could neither
         be found nor find anyone until NearShare was restarted.
         """
-        known = _local_addresses()
+        known = _local_addresses(), _interfaces()
         while True:
             await asyncio.sleep(NETWORK_POLL_INTERVAL)
-            current = _local_addresses()
+            current = _local_addresses(), _interfaces()
             if current == known and self.browser.active and (
                     self._advertiser.active or not self._want_visible):
                 continue
@@ -279,6 +281,8 @@ class NearShareService:
     async def _start_ble_scan(self) -> None:
         """Passive scan for Quick Share BLE beacons from phones; presence
         signal only (the beacon has no address), never fails startup."""
+        if loopback_only():
+            return
         try:
             await asyncio.to_thread(self._ble_scanner.start)
             self.ble_scan_status = "on"
@@ -310,12 +314,19 @@ class NearShareService:
             except OSError:
                 pass
 
+    async def watch_devices(self, watching: bool) -> None:
+        """Whether a window with the list of devices is open."""
+        self.browser.set_watching(watching)
+
     async def look_again(self) -> None:
         """Start the search for nearby devices over."""
         await self.browser.restart()
 
     async def _set_ble(self, on: bool) -> None:
         """Start/stop the BLE trigger beacon; never fails visibility."""
+        if loopback_only():
+            self.ble_status = "unavailable: kept to this computer"
+            return
         try:
             if on and not self._ble.active:
                 await asyncio.to_thread(self._ble.start)
@@ -646,6 +657,7 @@ class NearShareService:
             await self.look_again()
             return {"ok": True}
         if cmd == "peers":
+            self.browser.check_soon()
             return {"peers": [
                 {"instance": name, "name": p.device_name, "host": p.host,
                  "port": p.port, "type": p.device_type}

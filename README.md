@@ -470,6 +470,20 @@ withdrawn, except with Do Not Disturb, when it waits in the list. KDE does
 the same with its own setting. Desktops whose notifications have no buttons
 show the text; click it to open the window.
 
+### Which networks
+
+NearShare announces this computer and looks for others on real networks
+only: Wi-Fi, cable, a hotspot, a bridge with a network card in it. The
+networks of containers and virtual machines on this computer (`docker0`,
+`lxdbr0`, `virbr0`, ...) and VPN tunnels are left out, or every container
+with NearShare in it would look like a nearby device. To share with a
+virtual machine on purpose, give it a bridged network card, or start
+NearShare with `NEARSHARE_NETWORK=all`. `NEARSHARE_NETWORK=loopback` keeps
+it to this computer; the tests use that.
+
+A device that disappears without a word leaves the list within a minute
+while the window is open.
+
 ### Trusted devices
 
 Files between two of your own computers need no question each time. On one of

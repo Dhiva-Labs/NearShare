@@ -202,7 +202,7 @@ jobs:
           cp -r tests "$RUNNER_TEMP/pkgtests/tests"
           cd "$RUNNER_TEMP/pkgtests"
           export PYTHONPATH=/usr/share/nearshare
-          for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer test_trust test_names test_qr; do
+          for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer test_trust test_names test_qr test_presence; do
             echo "::group::tests.$m"
             python3 -m "tests.$m"
             echo "::endgroup::"
@@ -238,7 +238,7 @@ jobs:
           xvfb-run -a -s '-screen 0 1280x1024x24 -ac' \
             dbus-run-session -- python3 -m tests.test_window | tee window.txt
           grep -F "WINDOW TESTS PASSED" window.txt
-          dbus-run-session -- python3 -m tests.test_topbar | tee topbar.txt
+          python3 -m tests.test_topbar | tee topbar.txt
           grep -F "TOP BAR TESTS PASSED" topbar.txt
           # The sizes people tile windows to, with small and large text.
           xvfb-run -a -s '-screen 0 2100x1200x24 -ac' \

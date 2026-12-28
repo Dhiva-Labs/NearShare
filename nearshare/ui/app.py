@@ -355,6 +355,10 @@ class NearShareWindow(Adw.ApplicationWindow):
         self._install_actions()
         self._build_ui()
         self.connect("notify::is-active", self._on_active_changed)
+        for signal in ("map", "unmap"):
+            self.connect(signal, lambda _w, on=signal == "map":
+                         application.asyncio_thread.run_coroutine(
+                             application.service.watch_devices(on)))
 
     # -------------------------------------------------------------- build
 
@@ -446,7 +450,11 @@ class NearShareWindow(Adw.ApplicationWindow):
         home_scroller = scroller(Adw.Clamp(child=self._home_column,
                                            maximum_size=640))
         self._home_header = Adw.HeaderBar(
-            title_widget=Adw.WindowTitle(title="NearShare"))
+            # Not Adw.WindowTitle, which insists on five letters: with large
+            # text in a small window the buttons need the room.
+            title_widget=Gtk.Label(label="NearShare", css_classes=["title"],
+                                   ellipsize=Pango.EllipsizeMode.END,
+                                   single_line_mode=True, width_chars=1))
         self._home_header.pack_start(send_button)
         self._home_header.pack_end(menu_button)
         self._home_header.pack_end(settings_button)
@@ -498,12 +506,6 @@ class NearShareWindow(Adw.ApplicationWindow):
         beside.connect("unapply", lambda _b: GLib.idle_add(
             self._arrange, False, priority=GLib.PRIORITY_HIGH_IDLE))
         self.add_breakpoint(beside)
-        # Large text in a small window: the buttons matter more than the
-        # title, which the desktop shows as well.
-        tight = Adw.Breakpoint.new(Adw.BreakpointCondition.parse(
-            "max-width: 240sp"))
-        tight.add_setter(self._home_header, "show-title", False)
-        self.add_breakpoint(tight)
         # The service is usually still starting when the window is built
         # (registering on mDNS takes a second or two). Show the state it
         # is heading for rather than an "off" switch that flips itself.

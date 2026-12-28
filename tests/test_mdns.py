@@ -26,6 +26,10 @@ from nearshare.core.connection import build_endpoint_info, parse_endpoint_info
 
 PEER_IP = "192.168.7.20"
 
+# Everything here is made up, networks included: no need to stay on
+# loopback, and that would hide what is under test.
+os.environ.pop("NEARSHARE_NETWORK", None)
+
 
 # ------------------------------------------------------------------ fakes
 
@@ -52,7 +56,7 @@ class FakeAsyncZeroconf:
     instances: list["FakeAsyncZeroconf"] = []
     fail_unregister = False
 
-    def __init__(self, ip_version=None) -> None:
+    def __init__(self, interfaces=None, ip_version=None) -> None:
         self.zeroconf = object()
         self.registered: list = []
         self.closed = False
@@ -411,7 +415,7 @@ def test_browser_malformed_instance_names() -> None:
             for instance, want in cases.items():
                 name = f"{instance}.{mdns.SERVICE_TYPE}"
                 FakeInfo.records[name] = {}
-                b.peers.clear()
+                b._found.clear()
                 await b._resolve(name)
                 assert list(b.peers) == [name], instance
                 assert b.peers[name].endpoint_id == want, (instance, want)
@@ -440,14 +444,14 @@ def test_browser_malformed_txt_records() -> None:
             ]
             for props in bad_props:
                 FakeInfo.records[name] = {"properties": props}
-                b.peers.clear()
+                b._found.clear()
                 await b._resolve(name)
                 p = b.peers[name]  # must still produce a peer, never raise
                 assert p.device_name.endswith("(ABCD)"), (props, p.device_name)
             # a truncated name body keeps the part that arrived
             FakeInfo.records[name] = {"properties": {
                 b"n": mdns._b64(good[:-2]).encode()}}
-            b.peers.clear()
+            b._found.clear()
             await b._resolve(name)
             assert b.peers[name].device_name == "Nam"
     run(go())

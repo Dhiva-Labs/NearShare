@@ -1,13 +1,16 @@
 """The icon in the top bar, against a panel of our own on a private bus.
 
-Needs a session bus and passes without one:
+Starts a session bus for itself, never touching the one of the desktop, and
+passes without testing where that is not possible.
 
-    dbus-run-session -- .venv/bin/python -m tests.test_topbar
+Run:  .venv/bin/python -m tests.test_topbar
 """
 
 from __future__ import annotations
 
 import os
+import shutil
+import subprocess
 import sys
 import time
 
@@ -62,9 +65,14 @@ def menu(panel: Panel, icon: str) -> dict:
 
 
 def main() -> int:
-    if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
-        print("TOP BAR TESTS SKIPPED: no session bus")
-        return 0
+    if not os.environ.get("NEARSHARE_TEST_BUS"):
+        if shutil.which("dbus-run-session") is None:
+            print("TOP BAR TESTS SKIPPED: no dbus-run-session")
+            return 0
+        return subprocess.run(
+            ["dbus-run-session", "--", sys.executable, "-m",
+             "tests.test_topbar"],
+            env={**os.environ, "NEARSHARE_TEST_BUS": "1"}).returncode
     actions: list[str] = []
     places: list[bool] = []
     icon = TopBarIcon(actions.append, places.append, bus=connect())

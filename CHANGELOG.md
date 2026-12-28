@@ -55,6 +55,10 @@ shared one version number since then; the Debian package keeps its own `~noble1`
   shortened for others, at whole letters and words, and the default is the computer's own name.
   The settings show the name as a phone will show it.
 - The snap never showed a notification, and a second start did not bring up the running window.
+- Devices that left without a goodbye stayed in the list for up to an hour. While the window is open
+  they now go within a minute. A program that was restarted shows once, not once per start.
+- NearShare in containers and virtual machines on this computer is no longer listed as a nearby
+  device. `NEARSHARE_NETWORK=all` brings that back.
 - Files with a colon or backslash in the name could not be sent to phones.
 - After joining another Wi-Fi network, or starting before there was one, NearShare could neither be
   found nor find anyone until it was restarted.

@@ -54,7 +54,7 @@ PY
 # by default), which only a login session has; the repo's test job does the same.
 XDG_RUNTIME_DIR="$(mktemp -d)"
 export XDG_RUNTIME_DIR
-for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer test_trust test_names test_qr; do
+for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer test_trust test_names test_qr test_presence; do
   echo "== tests.$m"
   python3 -m "tests.$m"
 done

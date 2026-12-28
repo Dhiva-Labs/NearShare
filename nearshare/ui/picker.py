@@ -525,6 +525,7 @@ class PickerApplication(Adw.Application):
         self.device_name = self.service.device_name
         self.service.on_peers_changed = lambda peers: idle(
             self._safe_window_call("update_peers", peers))
+        self.asyncio_thread.run_coroutine(self.service.watch_devices(True))
         self.asyncio_thread.run_coroutine(self.service.browser.start())
 
     # ------------------------------------------------------------- sending
