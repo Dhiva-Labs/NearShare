@@ -495,7 +495,12 @@ class Tray(Gtk.Stack):
 
 def announce(widget: Gtk.Widget, message: str) -> None:
     """Have a screen reader say something that just happened."""
-    if hasattr(widget, "announce"):
+    if not hasattr(widget, "announce"):
+        return
+    # Without an accessibility bus GTK uses a stand-in that cannot announce,
+    # and GTK 4.14 crashes when it is asked to.
+    context = widget.get_at_context()
+    if context is not None and context.__gtype__.name != "GtkTestATContext":
         widget.announce(message, Gtk.AccessibleAnnouncementPriority.MEDIUM)
 
 
@@ -855,6 +860,8 @@ def empty_state(on_look_again: Callable[[], None],
         if run is None:
             continue
         button = Gtk.Button(label=label)
+        button.get_child().set_wrap(True)
+        button.get_child().set_justify(Gtk.Justification.CENTER)
         button.connect("clicked", lambda _b, run=run: run())
         buttons.append(button)
         if run is on_qr:

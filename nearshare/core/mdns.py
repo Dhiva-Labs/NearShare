@@ -98,8 +98,19 @@ class Advertiser:
         self.port = port
         self._aiozc: AsyncZeroconf | None = None
         self._info: ServiceInfo | None = None
+        self._turn = asyncio.Lock()
 
     async def start(self) -> None:
+        # One after the other: while the old announcement is being taken
+        # back it still answers for the name, and a new one fails.
+        async with self._turn:
+            await self._start()
+
+    async def stop(self) -> None:
+        async with self._turn:
+            await self._stop()
+
+    async def _start(self) -> None:
         if self._aiozc is not None:
             return
         instance = encode_instance_name(self.endpoint_id)
@@ -125,7 +136,7 @@ class Advertiser:
             raise
         log.info("advertising as %r on port %d", self.device_name, self.port)
 
-    async def stop(self) -> None:
+    async def _stop(self) -> None:
         if self._aiozc is None:
             return
         aiozc, info = self._aiozc, self._info

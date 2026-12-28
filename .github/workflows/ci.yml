@@ -230,7 +230,12 @@ jobs:
       # Receiving, sending, cancelling and a second start, through the real
       # window and over real connections on this machine.
       - name: Drive the window
+        env:
+          # A crash must say where, and nothing may be lost with it.
+          PYTHONFAULTHANDLER: '1'
+          PYTHONUNBUFFERED: '1'
         run: |
+          set -o pipefail
           cd "$RUNNER_TEMP/pkgtests"
           export PYTHONPATH=/usr/share/nearshare GSK_RENDERER=cairo GDK_BACKEND=x11
           XDG_RUNTIME_DIR=$(mktemp -d)

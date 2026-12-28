@@ -269,7 +269,8 @@ class NearShareService:
             try:
                 await self._advertiser.start()
             except Exception as exc:
-                log.warning("cannot advertise yet: %s", exc)
+                log.warning("cannot advertise yet: %s",
+                            str(exc) or type(exc).__name__)
             await self._set_ble(True)
         elif not visible and self._advertiser.active:
             await self._advertiser.stop()
@@ -526,7 +527,8 @@ class NearShareService:
             try:
                 await self._advertiser.start()
             except Exception as exc:
-                log.warning("cannot advertise yet: %s", exc)
+                log.warning("cannot advertise yet: %s",
+                            str(exc) or type(exc).__name__)
 
     async def send_by_code(
             self, invitation: QrInvitation,

@@ -166,6 +166,13 @@ parts:
     # gir1.2-gtk-4.0 gir1.2-adw-1` alongside (not inside) the venv.
     python-requirements:
       - requirements.txt
+    # The python plugin updates pip in its venv, but with the SDK's
+    # dist-packages on PYTHONPATH it goes on running the SDK's older pip.
+    # From 26.3 on, pip's start script needs a name the old one does not
+    # have, and every later call fails. Only for the build; nothing of pip
+    # is in the snap (CI checks).
+    build-environment:
+      - PIP_CONSTRAINT: $CRAFT_PART_SRC/packaging/snap-pip-constraints.txt
     override-build: |
       craftctl default
 

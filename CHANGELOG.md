@@ -60,6 +60,7 @@ shared one version number since then; the Debian package keeps its own `~noble1`
   they now go within a minute. A program that was restarted shows once, not once per start.
 - NearShare in containers and virtual machines on this computer is no longer listed as a nearby
   device. `NEARSHARE_NETWORK=all` brings that back.
+- Hiding this computer and showing it again at once could leave it unannounced for some seconds.
 - Files with a colon or backslash in the name could not be sent to phones.
 - After joining another Wi-Fi network, or starting before there was one, NearShare could neither be
   found nor find anyone until it was restarted.

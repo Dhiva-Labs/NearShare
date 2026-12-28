@@ -231,6 +231,40 @@ def test_advertiser_registers_service_record() -> None:
     print("advertiser: service name, port, TXT payload, idempotent start/stop")
 
 
+def test_advertiser_hidden_and_shown_at_once() -> None:
+    async def go():
+        with patched():
+            busy: list[str] = []
+
+            async def slow_unregister(self, info) -> None:
+                busy.append("leaving")
+                await asyncio.sleep(0.05)
+                busy.remove("leaving")
+                self.registered.remove(info)
+
+            async def register(self, info) -> None:
+                assert not busy, "the old announcement still answers"
+                self.registered.append(info)
+
+            old = (FakeAsyncZeroconf.async_unregister_service,
+                   FakeAsyncZeroconf.async_register_service)
+            FakeAsyncZeroconf.async_unregister_service = slow_unregister
+            FakeAsyncZeroconf.async_register_service = register
+            try:
+                adv = mdns.Advertiser("Box", "ZZZZ", 1)
+                await adv.start()
+                await asyncio.gather(adv.stop(), adv.start())
+                assert adv.active
+                assert len(FakeAsyncZeroconf.instances[-1].registered) == 1
+                await asyncio.gather(adv.stop(), adv.start(), adv.stop())
+                assert not adv.active
+            finally:
+                (FakeAsyncZeroconf.async_unregister_service,
+                 FakeAsyncZeroconf.async_register_service) = old
+    run(go())
+    print("advertiser: hidden and shown again at once, one after the other")
+
+
 def test_advertiser_stop_state_reset_on_unregister_error() -> None:
     async def go():
         with patched():
@@ -679,6 +713,7 @@ def main() -> int:
     test_instance_name_rejects_non_ascii_id()
     test_endpoint_info_in_txt_roundtrips()
     test_advertiser_registers_service_record()
+    test_advertiser_hidden_and_shown_at_once()
     test_advertiser_stop_state_reset_on_unregister_error()
     test_local_ipv4s_parses_ip_json()
     test_local_ipv4s_falls_back_on_bad_output()
