@@ -32,10 +32,12 @@ from typing import Callable
 
 from . import names
 from .ble import BleAdvertiser, BleScanner, BleUnavailable
-from .connection import (Events, InboundConnection, OutboundConnection,
-                         announced_name, describe_error,
+from .connection import (MAX_DEVICE_NAME_CHARS, Events, InboundConnection,
+                         OutboundConnection, announced_name, clean_text,
+                         describe_error,
                          random_endpoint_id)
 from .mdns import Advertiser, Browser, Peer, _local_addresses
+from .qr import SETTLE_SECONDS, VALID_SECONDS, QrError, QrInvitation
 from .trust import TrustStore
 
 log = logging.getLogger("nearshare.service")
@@ -133,6 +135,7 @@ class NearShareService:
         self.events_for: Callable[[str], Events] | None = None
         self._want_visible = False
         self._network_task: asyncio.Task | None = None
+        self._watchers: list[Callable[[dict[str, Peer]], None]] = []
         self._session_ids = itertools.count(1)
         self.last_ble_activity: float = 0.0
         self._ble_notified_at: float = 0.0
@@ -429,7 +432,8 @@ class NearShareService:
         return self.events_for(session) if self.events_for else self.events
 
     async def send_files(self, peer: Peer, files: list[Path],
-                         session: str | None = None) -> None:
+                         session: str | None = None,
+                         invitation: QrInvitation | None = None) -> None:
         """Send files to a discovered peer. Raises on failure.
 
         Pass a session from new_session_id() to be able to cancel exactly
@@ -442,7 +446,7 @@ class NearShareService:
         conn = OutboundConnection(peer.host, peer.port, events,
                                   self.device_name, files,
                                   peer_name=peer.device_name,
-                                  trust=self.trust)
+                                  trust=self.trust, invitation=invitation)
         await self._run_tracked(conn, "send", session)
 
     async def pair(self, peer: Peer, session: str) -> None:
@@ -507,7 +511,46 @@ class NearShareService:
             except Exception as exc:
                 log.warning("cannot advertise yet: %s", exc)
 
+    async def send_by_code(self, invitation: QrInvitation, files: list[Path],
+                           session: str,
+                           on_scanned: Callable[[Peer], None]) -> None:
+        """Wait for the device that scans the code, then send it the files.
+
+        Raises QrError if nobody did in time, or more than one device.
+        """
+        first: asyncio.Future = asyncio.get_running_loop().create_future()
+
+        def look(peers: dict[str, Peer]) -> None:
+            # Also after the first answer: a second one stops everything,
+            # up to the moment the files are announced.
+            for peer in peers.values():
+                name = invitation.read(peer.qr_record)
+                if name is None:
+                    continue
+                invitation.hosts.add(peer.host)
+                if not first.done():
+                    name = clean_text(name, MAX_DEVICE_NAME_CHARS)
+                    first.set_result(dataclasses.replace(
+                        peer, device_name=name or peer.device_name))
+
+        self._watchers.append(look)
+        try:
+            look(self.browser.peers)
+            try:
+                peer = await asyncio.wait_for(first, VALID_SECONDS)
+            except asyncio.TimeoutError:
+                raise QrError("nobody scanned the code in time") from None
+            await asyncio.sleep(SETTLE_SECONDS)
+            invitation.claim()
+            on_scanned(peer)
+            await self.send_files(peer, files, session, invitation)
+        finally:
+            self._watchers.remove(look)
+            invitation.close()
+
     def _peers_changed(self, peers: dict[str, Peer]) -> None:
+        for watcher in list(self._watchers):
+            watcher(peers)
         if self.on_peers_changed:
             self.on_peers_changed(peers)
 

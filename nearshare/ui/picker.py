@@ -40,6 +40,7 @@ import logging
 import socket
 import sys
 import time
+from concurrent.futures import CancelledError
 from pathlib import Path
 from typing import Any
 
@@ -94,8 +95,10 @@ from ..core.connection import (Events, OutboundConnection,  # noqa: E402
 from ..core.mdns import Peer  # noqa: E402
 from ..core.service import (NearShareService, control_socket_path,  # noqa: E402
                             default_device_name)
+from ..core.qr import QrInvitation  # noqa: E402
 from ..core.trust import TrustStore  # noqa: E402
 from . import prefs  # noqa: E402
+from .qrdialog import QrDialog  # noqa: E402
 from .style import APP_ID, install_css  # noqa: E402
 from .asyncio_glue import (AsyncioThread, Coalescer,  # noqa: E402
                            bridge_future_to_asyncio, idle)
@@ -213,11 +216,12 @@ class PickerWindow(Adw.ApplicationWindow):
                 label=f"{count_files(len(self.rejected))} left out: folders "
                       "can't be sent.", wrap=True, margin_top=6,
                 justify=Gtk.Justification.CENTER, css_classes=["warning"]))
-        tray = Tray(None, None)
+        tray = Tray(None, None, self._show_qr)
         tray.set_files(self.files, "pick a device")
         self.field = NearbyField(tray)
         self.field.set_vexpand(True)
-        placeholder, self._set_searching = empty_state(self._look_again)
+        placeholder, self._set_searching = empty_state(self._look_again,
+                                                       self._show_qr)
         self.field.set_placeholder(placeholder)
         self.devices = DeviceList(self.field, self._on_device_clicked, None)
         self.devices.set_files(self.files)
@@ -227,7 +231,7 @@ class PickerWindow(Adw.ApplicationWindow):
             justify=Gtk.Justification.CENTER, css_classes=["error"])
         box.append(self._lost)
         box.append(self.field)
-        self._settling = settle(6, self._on_settled)
+        self._settling = settle(8, self._on_settled)
         scroller = Gtk.ScrolledWindow(
             child=box, hscrollbar_policy=Gtk.PolicyType.NEVER)
         self.field.follow(scroller, lambda: 40 if self.rejected else 8)
@@ -242,7 +246,7 @@ class PickerWindow(Adw.ApplicationWindow):
             return
         self._set_searching(True)
         self.field.ping(times=3)
-        self._settling = settle(6, self._on_settled)
+        self._settling = settle(8, self._on_settled)
         self.app.look_again()
 
     def _build_progress_page(self) -> Gtk.Widget:
@@ -299,7 +303,38 @@ class PickerWindow(Adw.ApplicationWindow):
 
     # ---------------------------------------------------------- sending
 
+    def _show_qr(self) -> None:
+        running: dict[str, Any] = {}
+
+        def start() -> None:
+            invitation = running["invitation"] = QrInvitation()
+            dialog.show_code(invitation.url)
+
+            def scanned(peer: Peer) -> None:
+                dialog.finish()
+                self._show_sending(peer)
+
+            def failed(message: str) -> None:
+                if self._sending():
+                    self.show_result(False, message)
+                elif running["invitation"] is invitation:
+                    dialog.show_problem(message)
+
+            self.app.start_qr_send(invitation, self.files, scanned, failed)
+
+        def stop() -> None:
+            running["invitation"].close()
+            self.app.cancel_send()
+
+        dialog = QrDialog(stop, start)
+        start()
+        dialog.present(self)
+
     def _start_send(self, peer: Peer) -> None:
+        self._show_sending(peer)
+        self.app.start_send(peer, self.files)
+
+    def _show_sending(self, peer: Peer) -> None:
         self._peer = peer
         self._started_at = 0.0
         self.badge.set_device(peer.device_name, peer.device_type)
@@ -312,7 +347,6 @@ class PickerWindow(Adw.ApplicationWindow):
         self.back_button.set_visible(False)
         self.close_button.set_visible(False)
         self.stack.set_visible_child_name("progress")
-        self.app.start_send(peer, self.files)
 
     def _back_to_peers(self) -> None:
         self.stack.set_visible_child_name("peers")
@@ -499,6 +533,34 @@ class PickerApplication(Adw.Application):
         self._send_future = self.asyncio_thread.run_coroutine(
             self._run_send(peer, files))
 
+    def start_qr_send(self, invitation: QrInvitation, files: list[Path],
+                      on_scanned, on_failed) -> None:
+        """Always with a search of our own: the answer to the code is not
+        among what the running app tells about the devices it sees."""
+        service = NearShareService(
+            device_name=self.device_name or prefs.device_name(),
+            events=self._events())
+
+        async def run() -> None:
+            await service.browser.start()
+            try:
+                await service.send_by_code(
+                    invitation, files, service.new_session_id(),
+                    lambda peer: idle(on_scanned, peer))
+            finally:
+                await service.browser.stop()
+
+        def after(_result, exc: BaseException | None) -> None:
+            self._progress.drop("send")
+            if exc is None:
+                self._safe_window_call("show_result", True, None)()
+            elif not isinstance(exc, (asyncio.CancelledError, CancelledError)):
+                on_failed(describe_error(exc))
+            elif self.window is not None and self.window._sending():
+                self.window.show_result(False, None)
+
+        self._send_future = self.asyncio_thread.run_coroutine(run(), after)
+
     def cancel_send(self) -> None:
         """Stop the send in progress. The connection says goodbye to the
         receiver as the cancelled task unwinds."""
@@ -510,16 +572,18 @@ class PickerApplication(Adw.Application):
         idle(self._safe_window_call("ask_unproven", device, pin, set_result))
         return await future
 
-    async def _run_send(self, peer: Peer, files: list[Path]) -> None:
-        device_name = (self.device_name or prefs.device_name()
-                       or default_device_name())
-        events = Events(
+    def _events(self) -> Events:
+        return Events(
             on_progress=lambda dev, done, total: self._progress.push(
                 "send", (done, total)),
             on_pin=lambda dev, pin: idle(
                 self._safe_window_call("show_pin", pin)),
             on_unproven=self._ask_unproven)
-        conn = OutboundConnection(peer.host, peer.port, events, device_name,
+
+    async def _run_send(self, peer: Peer, files: list[Path]) -> None:
+        device_name = (self.device_name or prefs.device_name()
+                       or default_device_name())
+        conn = OutboundConnection(peer.host, peer.port, self._events(), device_name,
                                   files, peer_name=peer.device_name,
                                   trust=TrustStore())
         try:

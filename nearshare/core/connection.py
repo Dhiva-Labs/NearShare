@@ -36,6 +36,7 @@ from ..proto import wire_format_pb2 as wf
 from . import names
 from . import trust as trust_mod
 from .crypto import D2DCipher, HandshakeError, Ukey2Client, Ukey2Server
+from .qr import QrError, QrInvitation
 from .trust import RECEIVER, SENDER, TrustedDevice, TrustError, TrustStore
 
 log = logging.getLogger("nearshare.connection")
@@ -144,7 +145,7 @@ def safe_filename(name: str, fallback: str = "received-file") -> str:
 
 def describe_error(exc: BaseException) -> str:
     """What went wrong, for the person using the app."""
-    if isinstance(exc, (HandshakeError, TrustError)):
+    if isinstance(exc, (HandshakeError, TrustError, QrError)):
         return str(exc)
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return str(exc) or "the other device stopped responding"
@@ -216,6 +217,9 @@ def announced_filename(name: str) -> str:
     return re.sub(r"[:/\\\x00]", "_", name) or "file"
 
 
+_HIDDEN = 0x10  # flag in the endpoint info: no name in it
+
+
 def build_endpoint_info(device_name: str, device_type: int = 3) -> bytes:
     """Endpoint info blob: flags byte (device type in bits 1-3), 16 random
     bytes, then length-prefixed UTF-8 device name. device_type 3 = laptop.
@@ -231,7 +235,7 @@ def parse_endpoint_info(info: bytes) -> tuple[str, int]:
     """Return (device_name, device_type) from an endpoint info blob."""
     device_type = (info[0] >> 1) & 0x07 if info else 0
     name = "Unknown device"
-    if len(info) > 18:
+    if len(info) > 18 and not info[0] & _HIDDEN:
         n = info[17]
         raw = info[18:18 + n]
         try:
@@ -248,6 +252,24 @@ def parse_endpoint_info(info: bytes) -> tuple[str, int]:
             if cleaned:
                 name = cleaned
     return name, device_type
+
+
+def qr_record(info: bytes) -> bytes | None:
+    """What a device that scanned a QR code adds to its endpoint info, see
+    qr.py: record type 1 of those after the name. The name is left out,
+    with its length, if the device is not visible to others."""
+    at = 17
+    if info and not info[0] & _HIDDEN:
+        at += 1 + (info[17] if len(info) > 17 else 0)
+    while at + 2 <= len(info):
+        kind, length = info[at], info[at + 1]
+        value = info[at + 2:at + 2 + length]
+        if len(value) < length:
+            return None
+        if kind == 1:
+            return value
+        at += 2 + length
+    return None
 
 
 # ---------------------------------------------------------------- model
@@ -342,6 +364,7 @@ class _ConnectionBase:
         self.events = events
         self.trust = trust
         self.trusted: TrustedDevice | None = None
+        self.invitation: QrInvitation | None = None  # outbound only
         self._auth_string = b""
         self.cipher: D2DCipher | None = None
         self.peer_name = "Unknown device"
@@ -470,6 +493,9 @@ class _ConnectionBase:
         pke.v1.type = wf.V1Frame.PAIRED_KEY_ENCRYPTION
         pke.v1.paired_key_encryption.signed_data = os.urandom(72)
         pke.v1.paired_key_encryption.secret_id_hash = os.urandom(6)
+        if self.invitation is not None:
+            pke.v1.paired_key_encryption.qr_code_handshake_data = \
+                self.invitation.sign(self._auth_string)
         ours = pke.SerializeToString()
         if self.trust is not None:
             ours = trust_mod.attach(
@@ -959,7 +985,8 @@ class OutboundConnection(_ConnectionBase):
                  device_name: str, files: list[Path],
                  endpoint_id: str | None = None,
                  peer_name: str | None = None,
-                 trust: TrustStore | None = None, pair: bool = False) -> None:
+                 trust: TrustStore | None = None, pair: bool = False,
+                 invitation: QrInvitation | None = None) -> None:
         # reader/writer attached in run() after connecting
         self.host = host
         self.port = port
@@ -968,6 +995,7 @@ class OutboundConnection(_ConnectionBase):
         self.endpoint_id = endpoint_id or random_endpoint_id()
         self._events = events
         self._trust = trust
+        self._invitation = invitation  # the QR code the receiver scanned
         self._pairing = pair  # exchange keys instead of sending files
         self._peer_name = peer_name  # from mDNS discovery, if known
         self.peer_name = peer_name or "Unknown device"
@@ -986,6 +1014,7 @@ class OutboundConnection(_ConnectionBase):
                 self._events.on_error(self.peer_name, describe_error(exc))
             raise
         super().__init__(reader, writer, self._events, self._trust)
+        self.invitation = self._invitation
         if self._peer_name:
             self.peer_name = self._peer_name
         keep_alive_task: asyncio.Task | None = None
@@ -1067,6 +1096,9 @@ class OutboundConnection(_ConnectionBase):
     async def _check_identity(self) -> None:
         """Before anything about the files is said: is this who the person
         thinks it is?"""
+        if self.invitation is not None:
+            # Somebody else may have answered while we were connecting.
+            self.invitation.check_single()
         if self.trusted is not None:
             if self.events.on_trusted:
                 self.events.on_trusted(self.peer_name, self.trusted)

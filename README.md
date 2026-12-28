@@ -438,6 +438,11 @@ from its name, so you recognise it; the PIN is what proves who it is.
   notification with Accept and Decline buttons, so it can be answered
   without finding the window. Received files can be opened, shown in Files,
   or dragged out of the list.
+- **QR code**: with files ready, **Show QR Code**, scan it with the phone's
+  camera and open the link. The phone need not be visible or have Bluetooth
+  on, but it has to be on the same Wi-Fi. The other way round there is
+  nothing to scan: a phone that wants to send finds a visible computer by
+  itself.
 - **Nobody there?** Look Again (F5) starts the search over.
 - **Trust another computer**: see [Trusted devices](#trusted-devices).
 - **Preferences** (Ctrl+,): the name other devices see, where received
@@ -595,6 +600,12 @@ covered further here.
   other identity check for phones — always compare the PIN before accepting a
   transfer from a device you don't recognize. Names, shapes and colours are
   no proof: anyone can choose a name.
+- **QR codes** ([qr.py](nearshare/core/qr.py)): every code has a key of its
+  own, for one device and two minutes. The phone can check that it talks to
+  the computer whose code it scanned. The other way round there is no such
+  check: the phone announces on the network that it scanned the code, and
+  somebody on the same network could repeat that. If a second address does,
+  nothing is sent. Compare the PIN if in doubt.
 - **Hidden means unreachable**: with visibility off, connections are refused,
   not only unannounced.
 - **What `PairedKeyResult.UNABLE` means**: Quick Share normally lets

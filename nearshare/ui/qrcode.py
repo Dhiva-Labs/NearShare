@@ -1,7 +1,7 @@
 """A tiny, dependency-free QR Code encoder plus a GTK4 widget to draw it.
 
 We only need to encode short ``WIFI:...`` strings (see hotspot.py) for the
-"Direct mode" pairing flow, so this is deliberately not a general-purpose
+"Direct mode" pairing flow and the links in core/qr.py, so this is deliberately not a general-purpose
 QR library: it implements byte mode only, error-correction level L only,
 and versions 1-6 (up to 136 data bytes), which is enough headroom for any
 SSID/password we generate ourselves. Longer input raises ValueError with
@@ -406,15 +406,16 @@ class QrCodeArea(Gtk.Widget):
     SIZE = 220
     QUIET_ZONE = 4  # modules of white around the code, part of the standard
 
-    def __init__(self, text: str = "") -> None:
+    def __init__(self, text: str = "", size: int = SIZE) -> None:
         super().__init__(accessible_role=Gtk.AccessibleRole.IMG)
         self._matrix: list[list[bool]] | None = None
-        self.set_size_request(self.SIZE, self.SIZE)
+        self.set_size_request(size, size)
         self.update_property([Gtk.AccessibleProperty.LABEL],
-                             ["QR code to join this network"])
+                             ["QR code"])
         self.set_text(text)
 
     def set_text(self, text: str) -> None:
+        self.text = text
         try:
             self._matrix = make_qr_matrix(text) if text else None
         except ValueError:

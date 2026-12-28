@@ -30,7 +30,8 @@ from typing import Callable
 from zeroconf import IPVersion, ServiceInfo, ServiceListener, Zeroconf
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
-from .connection import build_endpoint_info, clean_text, parse_endpoint_info
+from .connection import (build_endpoint_info, clean_text, parse_endpoint_info,
+                         qr_record)
 
 log = logging.getLogger("nearshare.mdns")
 
@@ -64,6 +65,8 @@ class Peer:
     device_type: int
     host: str
     port: int
+    # Set if the device says it scanned a QR code; whose, see qr.py.
+    qr_record: bytes | None = None
 
 
 class Advertiser:
@@ -309,11 +312,13 @@ class Browser:
                 endpoint_id = clean_text(raw[1:5].decode("ascii", "replace"), 4)
         except (ValueError, UnicodeDecodeError):
             pass
-        device_name, device_type = "Unknown device", 0
+        device_name, device_type, scanned = "Unknown device", 0, None
         n = info.properties.get(b"n")
         if n:
             try:
-                device_name, device_type = parse_endpoint_info(_unb64(n.decode()))
+                blob = _unb64(n.decode())
+                device_name, device_type = parse_endpoint_info(blob)
+                scanned = qr_record(blob)
             except (ValueError, IndexError):
                 pass
         if device_name == "Unknown device":
@@ -331,7 +336,8 @@ class Browser:
         self.peers[name] = Peer(instance=instance, endpoint_id=endpoint_id,
                                 device_name=device_name,
                                 device_type=device_type,
-                                host=addresses[0], port=info.port or 0)
+                                host=addresses[0], port=info.port or 0,
+                                qr_record=scanned)
         log.info("found peer %r at %s:%s", device_name, addresses[0], info.port)
         self.on_change(dict(self.peers))
 

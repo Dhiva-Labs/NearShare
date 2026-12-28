@@ -42,9 +42,11 @@ if SKIP is None:
     from nearshare.proto import wire_format_pb2 as wf
     from nearshare.ui import app as app_mod, picker
     from nearshare.ui.nearby import identity
+    from nearshare.ui.qrdialog import QrDialog
     from tests.test_hostile_peer import introduction
     from nearshare.core.trust import TrustStore
     from tests.test_payload_routing import FakeSender
+    from tests.test_qr import Phone as ScanningPhone
     from tests.test_trust import Laptop
 
 TMP = Path(tempfile.mkdtemp(prefix="ns-window-"))
@@ -274,6 +276,74 @@ def test_send(app, outside: Outside) -> None:
     window._clear_finished()
     assert not window.transfers_group.get_visible()
     print("send: PIN, declined, tried again, cancelled, unreachable")
+
+
+async def start_target(name: str, answer: bool = True) -> "NearShareService":
+    """Another device on this computer, with a runtime folder of its own."""
+    async def ask(_request) -> bool:
+        return answer
+
+    mine = os.environ["XDG_RUNTIME_DIR"]
+    os.environ["XDG_RUNTIME_DIR"] = tempfile.mkdtemp(prefix="ns-peer-")
+    try:
+        target = NearShareService(name, Path(tempfile.mkdtemp()),
+                                  Events(on_transfer_request=ask))
+        target.accept_while_hidden = True
+        await target.start(visible=False)
+        return target
+    finally:
+        os.environ["XDG_RUNTIME_DIR"] = mine
+
+
+def test_qr_code(app, outside: Outside) -> None:
+    window, service = app.window, app.service
+    path = TMP / "for the phone.txt"
+    path.write_text("hello")
+
+    def announce(record: bytes, port: int, host: str = "127.0.0.1") -> None:
+        peer = Peer("scan", "", "Pixel", 1, host, port, record)
+        app.asyncio_thread.loop.call_soon_threadsafe(
+            service._peers_changed, {f"scan-{host}": peer})
+
+    def shown() -> str:
+        wait_for(lambda: isinstance(window.get_visible_dialog(), QrDialog))
+        pump(0.3)
+        return window.get_visible_dialog()._code.text
+
+    target = outside.do(start_target("Pixel"))
+    window.stage_files([path])
+    window._show_qr()
+    announce(ScanningPhone(shown()).token, target.port)
+    wait_for(lambda: window._completed)
+    row = window._completed[-1]
+    wait_for(lambda: window.get_visible_dialog() is None)
+    assert not window._staged
+    assert row.subtitle_label.get_label().startswith("Sent"), \
+        row.subtitle_label.get_label()
+
+    # Two devices answer: said in the dialog, and a new code is one click.
+    window.stage_files([path])
+    window._show_qr()
+    first = shown()
+    phone = ScanningPhone(first)
+    announce(phone.token, target.port)
+    announce(phone.token, target.port, host="127.0.0.2")
+    dialog = window.get_visible_dialog()
+    wait_for(lambda: dialog._again.get_visible())
+    assert not dialog._code.get_visible()
+    press(dialog, "Show a New Code")
+    assert shown() != first
+    # Closed: the key is gone, a late answer changes nothing.
+    phone = ScanningPhone(shown())
+    dialog.force_close()
+    wait_for(lambda: not service._watchers)
+    announce(phone.token, target.port)
+    pump(0.3)
+    assert not window._active and window._staged
+    window._set_staged([])
+    window._clear_finished()
+    outside.do(target.stop())
+    print("QR code: scanned and sent, two answers refused, closed")
 
 
 def test_trusted_device(app, outside: Outside) -> None:
@@ -509,6 +579,7 @@ def main() -> int:
     test_receive_stopped_by_sender(app, outside)
     test_text(app, outside)
     test_send(app, outside)
+    test_qr_code(app, outside)
     test_trusted_device(app, outside)
     test_many_devices_and_sizes(app)
     test_nothing_piles_up(app)

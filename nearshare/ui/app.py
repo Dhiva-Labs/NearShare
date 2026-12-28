@@ -42,6 +42,7 @@ from ..core.connection import (Events, PairRequest,  # noqa: E402
 from ..core.hotspot import Hotspot, HotspotError  # noqa: E402
 from ..core.mdns import Peer  # noqa: E402
 from ..core.names import MAX_ANNOUNCED_BYTES, shorten  # noqa: E402
+from ..core.qr import QrError, QrInvitation  # noqa: E402
 from ..core.service import NearShareService, default_device_name  # noqa: E402
 from ..core.trust import TrustedDevice  # noqa: E402
 from . import prefs  # noqa: E402
@@ -55,6 +56,7 @@ from .nearby import (Badge, DeviceList, NearbyField,  # noqa: E402
                      PinDisplay, Tray, add_file_drag, add_file_drop, announce,
                      empty_state, file_icon, label_widget, settle)
 from .qrcode import QrCodeArea, wifi_qr_payload  # noqa: E402
+from .qrdialog import QrDialog  # noqa: E402
 from .style import APP_ID, install_css  # noqa: E402
 
 log = logging.getLogger("nearshare.ui.app")
@@ -789,16 +791,17 @@ class NearShareWindow(Adw.ApplicationWindow):
 
     def _build_field(self) -> None:
         self.tray = Tray(self._choose_files_to_stage,
-                         lambda: self._set_staged([]))
+                         lambda: self._set_staged([]), self._show_qr)
         self.field = NearbyField(self.tray)
         # Discovery has no "I've started looking and found nothing yet"
         # event (mdns.Browser only calls back on an actual change), so the
         # difference between searching and nobody there is a few seconds.
-        placeholder, self._set_searching = empty_state(self._look_again)
+        placeholder, self._set_searching = empty_state(self._look_again,
+                                                       self._show_qr)
         self.field.set_placeholder(placeholder)
         self.devices = DeviceList(self.field, self._on_peer_activated,
                                   self._send_chosen, self._trust_device)
-        self._settle_source = settle(6, self._on_search_settled)
+        self._settle_source = settle(8, self._on_search_settled)
 
     def _on_search_settled(self) -> None:
         self._settle_source = 0
@@ -809,7 +812,7 @@ class NearShareWindow(Adw.ApplicationWindow):
             return  # already looking
         self._set_searching(True)
         self.field.ping(times=3)
-        self._settle_source = settle(6, self._on_search_settled)
+        self._settle_source = settle(8, self._on_search_settled)
 
         def after(_result, exc: BaseException | None) -> None:
             if exc is not None:
@@ -1080,7 +1083,67 @@ class NearShareWindow(Adw.ApplicationWindow):
             self.toast(f"Still sending to {peer.device_name}")
             return
         session = self.app.service.new_session_id()
+        self._add_send_row(session, peer, files)
 
+        def after(_result, exc: BaseException | None) -> None:
+            # Normally the service's Events callbacks have reported the
+            # outcome; this is a backstop for anything outside that path.
+            if exc is not None and session in self._active:
+                self.on_transfer_error(session, peer.device_name,
+                                       describe_error(exc))
+
+        self.app.asyncio_thread.run_coroutine(
+            self.app.service.send_files(peer, files, session), after)
+
+    def _show_qr(self) -> None:
+        """For a phone that does not show up: it scans a code and then does."""
+        if not self._staged:
+            def chosen(paths: list[Path]) -> None:
+                self.stage_files(paths)
+                if self._staged:
+                    self._show_qr()
+
+            self._choose_files("Choose Files to Send", chosen)
+            return
+        files = self._staged
+        service = self.app.service
+        running: dict[str, Any] = {}
+
+        def stop() -> None:
+            running["invitation"].close()
+            running["task"].cancel()
+
+        def start() -> None:
+            session = service.new_session_id()
+            invitation = running["invitation"] = QrInvitation()
+            dialog.show_code(invitation.url)
+
+            def scanned(peer: Peer) -> None:
+                dialog.finish()
+                if self._staged == files:
+                    self._set_staged([])
+                self._add_send_row(session, peer, files)
+
+            def after(_result, exc: BaseException | None) -> None:
+                if exc is None or running["invitation"] is not invitation:
+                    return
+                if session in self._active:
+                    self.on_transfer_error(
+                        session, self._active[session].device,
+                        describe_error(exc))
+                elif isinstance(exc, QrError):
+                    dialog.show_problem(str(exc))
+
+            running["task"] = self.app.asyncio_thread.run_coroutine(
+                service.send_by_code(invitation, files, session,
+                                     lambda peer: idle(scanned, peer)), after)
+
+        dialog = QrDialog(stop, start)
+        start()
+        dialog.present(self)
+
+    def _add_send_row(self, session: str, peer: Peer,
+                      files: list[Path]) -> None:
         def retry(row: _TransferRow) -> None:
             # The same device may be back under another address by now.
             now = next((p for p in self.devices.peers.values()
@@ -1098,16 +1161,6 @@ class NearShareWindow(Adw.ApplicationWindow):
             [f.name for f in files], total_size(files),
             lambda _r: self._cancel(session), self._remove_row, retry,
             peer.device_type))
-
-        def after(_result, exc: BaseException | None) -> None:
-            # Normally the service's Events callbacks have reported the
-            # outcome; this is a backstop for anything outside that path.
-            if exc is not None and session in self._active:
-                self.on_transfer_error(session, peer.device_name,
-                                       describe_error(exc))
-
-        self.app.asyncio_thread.run_coroutine(
-            self.app.service.send_files(peer, files, session), after)
 
     def on_pin(self, session: str, device: str, pin: str) -> None:
         """An outgoing connection finished its key exchange: show the PIN

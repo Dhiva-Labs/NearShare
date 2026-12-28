@@ -25,6 +25,9 @@ shared one version number since then; the Debian package keeps its own `~noble1`
 - Dependencies: cryptography 51.0.1, zeroconf 0.154.1, protobuf 7.37.1.
 
 ### Added
+- Send with a QR code to a phone that does not show up: the phone scans it and receives, without
+  being visible to others first. Each code is good for one device and two minutes.
+- When nobody is found for a while, the window says what is usually the matter.
 - Trusted devices: pair two computers with NearShare 1.2 once, by comparing the PIN on both, and
   files between them are accepted without asking. Preferences lists them, to rename or remove. A
   device that only has the same name is asked about, with a warning. Phones cannot be trusted this

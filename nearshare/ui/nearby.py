@@ -398,7 +398,8 @@ class Tray(Gtk.Stack):
     """What lies in front of this computer."""
 
     def __init__(self, on_choose: Callable[[], None] | None,
-                 on_clear: Callable[[], None] | None) -> None:
+                 on_clear: Callable[[], None] | None,
+                 on_qr: Callable[[], None] | None = None) -> None:
         super().__init__(halign=Gtk.Align.CENTER, vhomogeneous=False,
                          hhomogeneous=False,
                          transition_type=Gtk.StackTransitionType.CROSSFADE)
@@ -421,8 +422,10 @@ class Tray(Gtk.Stack):
             empty.connect("clicked", lambda _b: on_choose())
         self.add_named(empty, "empty")
 
-        card = Gtk.Box(spacing=12, css_classes=["tray"],
-                       valign=Gtk.Align.CENTER)
+        whole = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
+                        css_classes=["tray"], valign=Gtk.Align.CENTER)
+        card = Gtk.Box(spacing=12)
+        whole.append(card)
         self._stack = PaperStack()
         card.append(self._stack)
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL,
@@ -443,7 +446,12 @@ class Tray(Gtk.Stack):
             clear.connect("clicked", lambda _b: on_clear())
             card.append(clear)
         add_file_drag(card, lambda: self._files)
-        self.add_named(card, "files")
+        if on_qr is not None:
+            code = Gtk.Button(label="Show QR Code", tooltip_text=
+                              "For a phone that does not show up here")
+            code.connect("clicked", lambda _b: on_qr())
+            whole.append(code)
+        self.add_named(whole, "files")
 
         ask = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8,
                       css_classes=["tray"], valign=Gtk.Align.CENTER)
@@ -793,30 +801,50 @@ class DeviceList:
             button.set_files(files)
 
 
-def empty_state(on_look_again: Callable[[], None]) -> tuple[Gtk.Widget, Callable]:
+HINTS = (
+    "Both on the same Wi-Fi? If that Wi-Fi has no internet, a phone may "
+    "quietly use mobile data instead.",
+    "Quick Share open on the phone to receive, and visible to everyone? "
+    "While the phone shows its own share screen, it cannot be found.",
+    "Bluetooth on?",
+)
+
+
+def empty_state(on_look_again: Callable[[], None],
+                on_qr: Callable[[], None]) -> tuple[Gtk.Widget, Callable]:
     """The text shown while no device is there, and a function that says
-    whether the search has only just begun."""
+    whether the search has only just begun. Once it has gone on for a
+    while: what is usually the matter, and the QR code as another way."""
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
                   valign=Gtk.Align.START, margin_start=12, margin_end=12)
     title = Gtk.Label(css_classes=["title-4"], wrap=True,
                       justify=Gtk.Justification.CENTER)
-    text = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER,
-                     max_width_chars=40)
-    button = Gtk.Button(label="Look Again", halign=Gtk.Align.CENTER,
-                        margin_top=4, css_classes=["pill"])
-    button.connect("clicked", lambda _b: on_look_again())
-    for widget in (title, text, button):
+    text = Gtk.Label(
+        label="Open Quick Share on the other device and keep it on screen.",
+        wrap=True, justify=Gtk.Justification.CENTER, max_width_chars=40)
+    hints = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                    halign=Gtk.Align.CENTER)
+    for hint in HINTS:
+        line = Gtk.Box(spacing=8)
+        line.append(Gtk.Label(label="•", valign=Gtk.Align.START,
+                              accessible_role=Gtk.AccessibleRole.PRESENTATION))
+        line.append(Gtk.Label(label=hint, wrap=True, xalign=0,
+                              max_width_chars=38))
+        hints.append(line)
+    buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                      halign=Gtk.Align.CENTER, margin_top=4)
+    for label, run in (("Show QR Code", on_qr), ("Look Again", on_look_again)):
+        button = Gtk.Button(label=label)
+        button.connect("clicked", lambda _b, run=run: run())
+        buttons.append(button)
+    for widget in (title, text, hints, buttons):
         box.append(widget)
 
     def set_searching(searching: bool) -> None:
         title.set_label("Looking around…" if searching else "Nobody nearby yet")
-        text.set_label(
-            "This takes a few seconds." if searching else
-            "Open Quick Share on the other device and keep it on screen. "
-            "Both devices need to be on the same Wi-Fi network.")
-        # Keeps its place, so that nothing jumps when it appears.
-        button.set_sensitive(not searching)
-        button.set_opacity(0.0 if searching else 1.0)
+        text.set_visible(searching)
+        hints.set_visible(not searching)
+        buttons.set_visible(not searching)
 
     set_searching(True)
     return box, set_searching
