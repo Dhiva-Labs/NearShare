@@ -24,6 +24,7 @@ MAX_LEARNED = 200
 
 _lock = threading.Lock()
 _cache: dict[str, str] | None = None
+_cache_stamp: tuple[int, int] | None = None
 
 
 def _path() -> Path:
@@ -33,8 +34,15 @@ def _path() -> Path:
 
 
 def _load() -> dict[str, str]:
-    global _cache
-    if _cache is None:
+    global _cache, _cache_stamp
+    # `nearshare rename` writes the file from another process.
+    try:
+        stat = _path().stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        stamp = None
+    if _cache is None or stamp != _cache_stamp:
+        _cache_stamp = stamp
         try:
             loaded = json.loads(_path().read_text())
         except (OSError, ValueError):
@@ -64,12 +72,15 @@ def all_names() -> dict[str, str]:
 
 
 def _save(cache: dict) -> None:
+    global _cache_stamp
     try:
         path = _path()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(cache, indent=1))
         os.replace(tmp, path)
+        stat = path.stat()
+        _cache_stamp = (stat.st_mtime_ns, stat.st_size)
     except OSError as exc:
         log.warning("could not persist device names: %s", exc)
 

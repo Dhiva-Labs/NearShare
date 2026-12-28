@@ -11,5 +11,10 @@
 # app, the Nautilus script/extension calling back into `nearshare
 # send-picker`) inherits it too, so `python3 -m nearshare` keeps
 # resolving no matter how deep the call chain goes.
+#
+# PYTHONSAFEPATH: `python3 -m` otherwise looks for modules in the current
+# directory first, and that may be a download folder. Exported as well, for
+# the same relaunches.
+export PYTHONSAFEPATH=1
 export PYTHONPATH="/usr/share/nearshare${PYTHONPATH:+:$PYTHONPATH}"
 exec /usr/bin/python3 -m nearshare.cli "$@"

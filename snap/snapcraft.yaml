@@ -29,7 +29,8 @@ description: |
     - Click a nearby device, or drop files on it, to send
     - Accept or decline incoming files from the window or straight from
       the notification
-    - Right-click a file in Files, then Open With > NearShare
+    - Right-click a file, then Open With > NearShare, or add "Send with
+      NearShare" to the menu itself with one command (see below)
     - Start at login, hidden, so the computer is always ready to receive
     - Script it: `nearshare send photo.jpg`, `nearshare toggle`,
       `nearshare status`
@@ -46,13 +47,15 @@ description: |
   receiving on a shared Wi-Fi network work without either, and the app
   shows these commands with a copy button until they are connected.
 
-  **Right-click "Send with NearShare" as a top-level menu item**
+  **"Send with NearShare" in the right-click menu**
 
-  A confined snap cannot add an extension to Files, so the snap offers
-  Open With instead. For the top-level menu item, use the .deb:
+  A confined snap cannot add to a file manager's menu by itself. This
+  command does, for Files, Nemo, Dolphin and Thunar, without sudo:
 
-      sudo add-apt-repository ppa:dhiva-labs/apps
-      sudo apt install nearshare
+      nearshare menu-script | sh
+
+  `nearshare menu-script` prints the script, so you can read it first.
+  `nearshare menu-script --remove | sh` takes the item away again.
 
   NearShare is an independent project, not affiliated with Google or
   Samsung.
@@ -100,12 +103,14 @@ apps:
     environment:
       HOME: $SNAP_REAL_HOME
 
-  # `nearshare.send` -- backs the "Open With > NearShare (send to phone)"
-  # entry in the file manager.
+  # `nearshare.send` -- what the right-click menu item runs
+  # (nearshare/filemanager.py). It has no desktop entry on purpose: the one
+  # it had up to 1.1.0 listed MIME types, which made NearShare the default
+  # application for them. Without it, snapd removes nearshare_send.desktop
+  # on refresh and every association made with it goes away.
   send:
     command: bin/nearshare-send
     extensions: [gnome]
-    desktop: usr/share/applications/nearshare-send.desktop
     plugs:
       - network
       - network-bind
@@ -152,18 +157,15 @@ parts:
       - python3-dev
       - libffi-dev
       - libssl-dev
-    # Runtime Python dependencies per README.md's `pip install zeroconf
-    # protobuf cryptography`. GTK4/libadwaita/PyGObject are NOT pip
+    # Runtime Python dependencies, the same as for a source checkout. GTK4/libadwaita/PyGObject are NOT pip
     # packages here (there's no PyPI wheel that reliably matches a given
     # system's GObject-Introspection typelibs -- see
     # nearshare/__main__.py's own comment on this) -- the gnome
     # extension below provides that runtime instead, the same way
     # README.md's non-snap install uses `apt install python3-gi
     # gir1.2-gtk-4.0 gir1.2-adw-1` alongside (not inside) the venv.
-    python-packages:
-      - zeroconf
-      - protobuf
-      - cryptography
+    python-requirements:
+      - requirements.txt
     override-build: |
       craftctl default
 
@@ -196,23 +198,21 @@ parts:
         unset PYTHONPATH
         /usr/bin/python3 -m venv "$protogen"
         "$protogen"/bin/python3 -m pip install --no-cache-dir --upgrade pip
-        "$protogen"/bin/python3 -m pip install --no-cache-dir grpcio-tools protobuf
+        "$protogen"/bin/python3 -m pip install --no-cache-dir \
+          -r "$CRAFT_PART_SRC"/requirements.txt -r "$CRAFT_PART_SRC"/requirements-build.txt
         bash "$CRAFT_PART_SRC"/tools/genproto.sh "$protogen"/bin/python3
       )
       rm -rf "$protogen"
 
       # ---- stage the nearshare package itself ---------------------
       # This project has no pyproject.toml/setup.py: the non-snap
-      # `bin/nearshare` launcher works by cd-ing to the project root
-      # and running `python -m nearshare.cli`, relying on the CWD for
-      # the package to be importable (see bin/nearshare). The python
+      # `bin/nearshare` launcher puts the project root on PYTHONPATH
+      # and runs `python -m nearshare.cli`. The python
       # plugin above only pip-installed the three runtime dependencies
       # into the venv for that same reason -- there is no packaging
       # metadata for it to additionally `pip install` the source itself.
-      # Reproduce the CWD trick instead of inventing packaging metadata
-      # this task isn't allowed to add outside snap/: stage the package
-      # tree under $SNAP/app and have both wrapper scripts below cd
-      # there before invoking python3 -m nearshare(.cli).
+      # Instead, stage the package tree under $SNAP/app and have the
+      # wrapper scripts below put that on PYTHONPATH.
       mkdir -p "$CRAFT_PART_INSTALL"/app
       cp -r "$CRAFT_PART_SRC"/nearshare "$CRAFT_PART_INSTALL"/app/nearshare
       find "$CRAFT_PART_INSTALL"/app/nearshare -name '__pycache__' -exec rm -rf {} +
@@ -240,30 +240,27 @@ parts:
         "$CRAFT_PART_INSTALL"/app/nearshare
 
       # ---- launcher wrappers -----------------------------------------
-      # `command:` can't itself `cd` first, so each app gets a tiny
-      # wrapper (mirrors what bin/nearshare does for the non-snap
-      # install).
+      # Each app gets a tiny wrapper that makes the package importable,
+      # like bin/nearshare for the non-snap install. No `cd`: file names on
+      # the command line are relative to where the user is. PYTHONSAFEPATH
+      # keeps Python from loading modules out of that directory.
       mkdir -p "$CRAFT_PART_INSTALL"/bin
       cat > "$CRAFT_PART_INSTALL"/bin/nearshare-cli <<'WRAP'
       #!/bin/sh
-      set -e
-      cd "$SNAP/app"
+      export PYTHONSAFEPATH=1
+      export PYTHONPATH="$SNAP/app${PYTHONPATH:+:$PYTHONPATH}"
       exec "$SNAP/bin/python3" -m nearshare.cli "$@"
       WRAP
       cat > "$CRAFT_PART_INSTALL"/bin/nearshare-gui <<'WRAP'
       #!/bin/sh
-      set -e
-      cd "$SNAP/app"
+      export PYTHONSAFEPATH=1
+      export PYTHONPATH="$SNAP/app${PYTHONPATH:+:$PYTHONPATH}"
       exec "$SNAP/bin/python3" -m nearshare "$@"
       WRAP
-      # Backs the "Open With -> NearShare (send to phone)" entry. A snap
-      # cannot install a Files extension, but an exported .desktop with
-      # %F puts NearShare in the right-click "Open With" list, which is
-      # the closest equivalent available under strict confinement.
       cat > "$CRAFT_PART_INSTALL"/bin/nearshare-send <<'WRAP'
       #!/bin/sh
-      set -e
-      cd "$SNAP/app"
+      export PYTHONSAFEPATH=1
+      export PYTHONPATH="$SNAP/app${PYTHONPATH:+:$PYTHONPATH}"
       exec "$SNAP/bin/python3" -m nearshare.cli send-picker "$@"
       WRAP
       chmod 755 "$CRAFT_PART_INSTALL"/bin/nearshare-cli \
@@ -300,15 +297,13 @@ parts:
     organize:
       icons/dev.dhivalabs.nearshare.svg: usr/share/icons/hicolor/scalable/apps/dev.dhivalabs.nearshare.svg
       dev.dhivalabs.nearshare.desktop: usr/share/applications/dev.dhivalabs.nearshare.desktop
-      nearshare-send.desktop: usr/share/applications/nearshare-send.desktop
-    # The main launcher and the "Open With" send entry ship, each wired
-    # to an app through its `desktop:` key above. nearshare-toggle.desktop
+    # Only the main launcher ships, wired to the gui app through its
+    # `desktop:` key above. nearshare-toggle.desktop
     # does not: it exists to be the target of a GNOME custom keybinding,
     # which a confined snap cannot create (see packaging/SNAP.md).
     stage:
       - usr/share/icons/hicolor/scalable/apps/dev.dhivalabs.nearshare.svg
       - usr/share/applications/dev.dhivalabs.nearshare.desktop
-      - usr/share/applications/nearshare-send.desktop
     override-build: |
       # The dump plugin populates the install dir with hard links, which
       # fails outright if an earlier interrupted build left files there.
@@ -318,7 +313,7 @@ parts:
       # snapd's desktop-file export rewrites only the Exec= line's
       # first (command) token to the real /snap/bin/nearshare.gui
       # path, and keeps everything after the first space as literal
-      # arguments. Upstream's `Exec=nearshare gui` is correct for the
+      # arguments. Upstream's `Exec=nearshare gui %F` is correct for the
       # non-snap install (bin/nearshare dispatches its own "gui"
       # subcommand), but unchanged here it would become
       # "/snap/bin/nearshare.gui gui" -- a stray "gui" argv reaching
@@ -333,9 +328,7 @@ parts:
       # usr/share/applications/. Patch it there; organize (a distinct,
       # later lifecycle step) then moves the already-patched file into
       # place before staging.
-      sed -i 's/^Exec=nearshare gui$/Exec=nearshare/' \
+      sed -i 's/^Exec=nearshare gui %F$/Exec=nearshare %F/' \
         "$CRAFT_PART_INSTALL"/dev.dhivalabs.nearshare.desktop
-      # Same rewrite for the send entry: snapd replaces the first token
-      # with /snap/bin/nearshare.send and keeps %F as a literal arg.
-      sed -i 's/^Exec=nearshare send-picker %F$/Exec=nearshare %F/' \
-        "$CRAFT_PART_INSTALL"/nearshare-send.desktop
+      grep -qx 'Exec=nearshare %F' \
+        "$CRAFT_PART_INSTALL"/dev.dhivalabs.nearshare.desktop

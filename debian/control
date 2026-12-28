@@ -25,7 +25,7 @@ Depends: ${misc:Depends},
 # degrade gracefully (mDNS-only, no Direct mode) when their backend is
 # missing, so neither is a hard Depends.
 # The Nautilus right-click "Send with NearShare" top-level menu item
-# (debian/extra/nearshare_menu.py, installed system-wide at
+# (nearshare/filemanager.py, installed system-wide at
 # /usr/share/nautilus-python/extensions/) needs python3-nautilus to
 # load. It's a Recommends (not a Depends) so apt installs it by default
 # on a normal `apt install`/`apt install ./nearshare_*.deb` -- but the
