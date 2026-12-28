@@ -94,9 +94,11 @@ from ..core.connection import (Events, OutboundConnection,  # noqa: E402
 from ..core.mdns import Peer  # noqa: E402
 from ..core.service import (NearShareService, control_socket_path,  # noqa: E402
                             default_device_name)
+from ..core.trust import TrustStore  # noqa: E402
 from . import prefs  # noqa: E402
 from .style import APP_ID, install_css  # noqa: E402
-from .asyncio_glue import AsyncioThread, Coalescer, idle  # noqa: E402
+from .asyncio_glue import (AsyncioThread, Coalescer,  # noqa: E402
+                           bridge_future_to_asyncio, idle)
 from .fmt import (count_files, human_duration,  # noqa: E402
                   human_size, human_speed, split_sendable, total_size)
 from .nearby import (Badge, DeviceList, NearbyField,  # noqa: E402
@@ -340,6 +342,22 @@ class PickerWindow(Adw.ApplicationWindow):
         announce(self, f"PIN {' '.join(pin)}. Check that {name} shows the "
                        "same.")
 
+    def ask_unproven(self, device: str, pin: str, set_result) -> None:
+        dialog = Adw.AlertDialog.new(
+            f"This May Not Be Your {device}",
+            f"You trust a device called {device}, but this one could not "
+            "prove to be it. Nothing has been sent. Send only if it shows "
+            "this PIN:")
+        dialog.set_extra_child(PinDisplay(pin))
+        dialog.add_response("no", "Cancel")
+        dialog.add_response("yes", "Send Anyway")
+        dialog.set_response_appearance(
+            "yes", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("no")
+        dialog.set_close_response("no")
+        dialog.choose(self, None, lambda source, result: set_result(
+            source.choose_finish(result) == "yes"))
+
     def show_result(self, success: bool, message: str | None) -> None:
         self.pin_display.set_visible(False)
         self.badge.set_progress(1.0 if success else None)
@@ -487,6 +505,11 @@ class PickerApplication(Adw.Application):
         if self._send_future is not None and not self._send_future.done():
             self._send_future.cancel()
 
+    async def _ask_unproven(self, device: str, pin: str) -> bool:
+        future, set_result = bridge_future_to_asyncio(self.asyncio_thread.loop)
+        idle(self._safe_window_call("ask_unproven", device, pin, set_result))
+        return await future
+
     async def _run_send(self, peer: Peer, files: list[Path]) -> None:
         device_name = (self.device_name or prefs.device_name()
                        or default_device_name())
@@ -494,9 +517,11 @@ class PickerApplication(Adw.Application):
             on_progress=lambda dev, done, total: self._progress.push(
                 "send", (done, total)),
             on_pin=lambda dev, pin: idle(
-                self._safe_window_call("show_pin", pin)))
+                self._safe_window_call("show_pin", pin)),
+            on_unproven=self._ask_unproven)
         conn = OutboundConnection(peer.host, peer.port, events, device_name,
-                                  files, peer_name=peer.device_name)
+                                  files, peer_name=peer.device_name,
+                                  trust=TrustStore())
         try:
             await conn.run()
         except asyncio.CancelledError:

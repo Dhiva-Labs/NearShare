@@ -346,6 +346,7 @@ async def _send(files: list[str], to: str | None, as_json: bool,
     the app to do it would leave nothing to show the PIN with."""
     from .core.connection import Events, OutboundConnection, describe_error
     from .core.service import default_device_name
+    from .core.trust import TrustStore
     from .ui import prefs
 
     def say(message: str) -> None:
@@ -381,9 +382,13 @@ async def _send(files: list[str], to: str | None, as_json: bool,
 
     name = ((status or {}).get("device_name") or prefs.device_name()
             or default_device_name())
-    conn = OutboundConnection(peer.host, peer.port, Events(on_pin=on_pin),
-                              name, [Path(f) for f in files],
-                              peer_name=peer.device_name)
+    events = Events(
+        on_pin=on_pin,
+        on_trusted=lambda _device, who: say(
+            f"This is {who.label}, a trusted device."))
+    conn = OutboundConnection(peer.host, peer.port, events, name,
+                              [Path(f) for f in files],
+                              peer_name=peer.device_name, trust=TrustStore())
     try:
         await conn.run()
     except Exception as exc:

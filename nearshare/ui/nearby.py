@@ -271,7 +271,8 @@ class DeviceButton(Gtk.Button):
     """One device in the field."""
 
     def __init__(self, peer: Peer, on_click: Callable[[], None],
-                 on_files: Callable[[list[Path]], None] | None) -> None:
+                 on_files: Callable[[list[Path]], None] | None,
+                 on_trust: Callable[[], None] | None = None) -> None:
         super().__init__(css_classes=["flat", "device"])
         self._box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.set_child(self._box)
@@ -301,7 +302,41 @@ class DeviceButton(Gtk.Button):
         self.connect("clicked", lambda _b: on_click())
         if on_files is not None:
             add_file_drop(self, on_files)
+        if on_trust is not None:
+            self._add_menu(on_click, on_trust)
         self._sync()
+
+    def _add_menu(self, on_send: Callable[[], None],
+                  on_trust: Callable[[], None]) -> None:
+        """Right-click, a long press, or the Menu key."""
+        actions = Gio.SimpleActionGroup()
+        for name, run in (("send", on_send), ("trust", on_trust)):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _a, _p, run=run: run())
+            actions.add_action(action)
+        self.insert_action_group("device", actions)
+        model = Gio.Menu()
+        model.append("Send Files…", "device.send")
+        model.append("Trust This Device…", "device.trust")
+        menu = Gtk.PopoverMenu.new_from_model(model)
+
+        def show(*_args) -> bool:
+            if menu.get_parent() is None:
+                menu.set_parent(self._box)
+            menu.popup()
+            return True
+
+        click = Gtk.GestureClick(button=Gdk.BUTTON_SECONDARY)
+        click.connect("pressed", show)
+        press = Gtk.GestureLongPress(touch_only=True)
+        press.connect("pressed", show)
+        keys = Gtk.ShortcutController()
+        for trigger in ("Menu", "<Shift>F10"):
+            keys.add_shortcut(Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string(trigger),
+                Gtk.CallbackAction.new(show)))
+        for controller in (click, press, keys):
+            self.add_controller(controller)
 
     def set_look(self, compact: bool, badge_size: int) -> None:
         """compact: one line of a list, with the badge beside the name."""
@@ -712,11 +747,13 @@ class DeviceList:
     """Keeps a NearbyField's buttons in step with the peers found."""
 
     def __init__(self, field: NearbyField, on_click: Callable[[str], None],
-                 on_files: Callable[[str, list[Path]], None] | None) -> None:
+                 on_files: Callable[[str, list[Path]], None] | None,
+                 on_trust: Callable[[str], None] | None = None) -> None:
         self.field = field
         self.peers: dict[str, Peer] = {}
         self.buttons: dict[str, DeviceButton] = {}
         self._on_click, self._on_files = on_click, on_files
+        self._on_trust = on_trust
         self._files: list[Path] = []
 
     def update(self, peers: dict[str, Peer]) -> None:
@@ -730,7 +767,9 @@ class DeviceList:
                 button = DeviceButton(
                     peer, lambda key=key: self._on_click(key),
                     (lambda files, key=key: self._on_files(key, files))
-                    if self._on_files else None)
+                    if self._on_files else None,
+                    (lambda key=key: self._on_trust(key))
+                    if self._on_trust else None)
                 button.set_files(self._files)
                 self.buttons[key] = button
                 self.field.add_device(button)

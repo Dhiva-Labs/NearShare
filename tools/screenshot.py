@@ -31,7 +31,8 @@ import nearshare.__main__  # noqa: E402,F401  (makes gi importable)
 from gi.repository import Adw, GLib, Graphene, Gsk, Gtk  # noqa: E402
 
 from nearshare.core import service as service_mod  # noqa: E402
-from nearshare.core.connection import FileOffer, TransferRequest  # noqa: E402
+from nearshare.core.connection import (FileOffer, PairRequest,  # noqa: E402
+                                       TransferRequest)
 from nearshare.core.mdns import Peer  # noqa: E402
 from nearshare.ui import app as app_mod, picker  # noqa: E402
 
@@ -128,6 +129,18 @@ def main_window(app, camera: Camera, files: list[Path], width: int) -> None:
     window.update_visibility(False)
     window.update_peers(peers(9))
     camera.shoot(window, "8-hidden-many-devices")
+    window.update_visibility(True)
+    window.update_peers(peers())
+    window.show_pair_request("p", PairRequest("meera@framework", "4821",
+                                              ours=True), lambda _agreed: None)
+    camera.shoot(window, "11-trust-a-computer")
+    window._questions.pop("p")[1].force_close()
+    if not app.service.trust.devices():
+        app.service.trust.add(b"\1" * 32, "meera@framework")
+    preferences = app_mod.PreferencesDialog(app)
+    preferences.present(window)
+    camera.shoot(window, "12-preferences")
+    preferences.force_close()
     window.destroy()
 
 

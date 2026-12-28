@@ -19,6 +19,15 @@ def device_icon(device_type: int) -> str:
     return DEVICE_TYPE_ICONS.get(device_type, "network-wireless-symbolic")
 
 
+WHY_NOT_A_PHONE = (
+    "Quick Share gives a phone no lasting proof of who it is that another "
+    "company's program could check: only devices of the same Google account "
+    "get to see it. All that is left is a name, and anybody can choose the "
+    "same name. So NearShare asks every time, and you compare the PIN. "
+    "Computers with NearShare 1.2 or later can prove who they are and be "
+    "trusted.")
+
+
 def human_size(n: int) -> str:
     size = float(n)
     for unit in ("B", "KB", "MB", "GB"):

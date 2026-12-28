@@ -36,15 +36,17 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from .. import __version__, autostart, cli  # noqa: E402
-from ..core.connection import (Events, TransferRequest,  # noqa: E402
-                               describe_error)
+from ..core.connection import (Events, PairRequest,  # noqa: E402
+                               TransferRequest, describe_error)
 from ..core.hotspot import Hotspot, HotspotError  # noqa: E402
 from ..core.mdns import Peer  # noqa: E402
 from ..core.service import NearShareService, default_device_name  # noqa: E402
+from ..core.trust import TrustedDevice  # noqa: E402
 from . import prefs  # noqa: E402
 from .asyncio_glue import (AsyncioThread, Coalescer,  # noqa: E402
                            bridge_future_to_asyncio, idle)
-from .fmt import (count_files, describe_files,  # noqa: E402
+from .fmt import (WHY_NOT_A_PHONE, count_files,  # noqa: E402
+                  describe_files,
                   human_duration, human_size, human_speed, split_sendable,
                   total_size)
 from .nearby import (Badge, DeviceList, NearbyField,  # noqa: E402
@@ -123,6 +125,7 @@ class _TransferRow:
         self.total = total
         self.done = 0
         self.finished = False
+        self.trusted = False  # proved to be a trusted device
         self.paths: list[Path] = []
         # Reset when the first byte moves: a send spends its first
         # seconds waiting for the other person to accept, and counting
@@ -359,6 +362,11 @@ class NearShareWindow(Adw.ApplicationWindow):
         self._requests: dict[str, tuple[TransferRequest, Callable[[bool], None],
                                         Adw.AlertDialog]] = {}
         self._answer_tokens: dict[str, str] = {}
+        # Other questions on screen (trust, a name without proof).
+        self._questions: dict[str, tuple[Callable[[bool], None],
+                                         Adw.AlertDialog]] = {}
+        self._pairing: set[str] = set()   # sessions started here
+        self._trusted: set[str] = set()   # sessions with a trusted device
         self._updating_visibility_switch = False
         self._updating_hotspot_switch = False
         # Only nag once per process run that closing the window doesn't
@@ -782,7 +790,7 @@ class NearShareWindow(Adw.ApplicationWindow):
         placeholder, self._set_searching = empty_state(self._look_again)
         self.field.set_placeholder(placeholder)
         self.devices = DeviceList(self.field, self._on_peer_activated,
-                                  self._send_chosen)
+                                  self._send_chosen, self._trust_device)
         self._settle_source = settle(6, self._on_search_settled)
 
     def _on_search_settled(self) -> None:
@@ -1098,7 +1106,11 @@ class NearShareWindow(Adw.ApplicationWindow):
         """An outgoing connection finished its key exchange: show the PIN
         the other person is being asked to check."""
         row = self._active.get(session)
-        if row is not None:
+        if row is not None and session in self._trusted:
+            # It has proved who it is; the PIN is only for the case that
+            # this computer is not trusted over there.
+            row.set_waiting_text(f"Trusted device · PIN {pin} if it asks")
+        elif row is not None:
             row.set_waiting_text(f"PIN {pin} · Waiting for the other side")
             self._pins[session] = (pin, device)
             self._sync_pin()
@@ -1128,6 +1140,7 @@ class NearShareWindow(Adw.ApplicationWindow):
     def _retire(self, session: str) -> None:
         """Move a finished transfer to the capped list of old ones."""
         self._completed.append(self._active.pop(session))
+        self._trusted.discard(session)
         while len(self._completed) > 5:
             self._completed.pop(0).remove()
         if self._pins.pop(session, None):
@@ -1172,8 +1185,9 @@ class NearShareWindow(Adw.ApplicationWindow):
                    f"Sent {count_files(len(paths))} to {device}")
         announce(self, summary)
         # The window is usually hidden or behind something else when a
-        # phone finishes sending: say so where it will be seen.
-        if not self.is_active():
+        # phone finishes sending: say so where it will be seen. And always
+        # when nobody was asked.
+        if (row.trusted and row.receiving) or not self.is_active():
             notification = Gio.Notification.new(summary)
             if row.receiving and paths:
                 notification.set_body(f"Saved to {paths[0].parent}")
@@ -1192,6 +1206,14 @@ class NearShareWindow(Adw.ApplicationWindow):
             self._finish_request(session, False)
             _take_down(entry[2])
             self.toast(f"{device}: {message}")
+        question = self._questions.pop(session, None)
+        if question is not None:
+            question[0](False)
+            _take_down(question[1])
+        if question is not None or session in self._pairing:
+            self._pairing.discard(session)
+            if session not in self._active:
+                self.toast(f"{device}: {message}")
         row = self._active.get(session)
         if row is not None:
             row.mark_error(message)
@@ -1200,6 +1222,107 @@ class NearShareWindow(Adw.ApplicationWindow):
         # Anything else is a connection that never got as far as asking.
         # Reporting those would let anybody on the network put messages on
         # this screen.
+
+    # --------------------------------------------------- trusted devices
+
+    def _trust_device(self, key: str) -> None:
+        peer = self.devices.peers.get(key)
+        if peer is None:
+            return
+        if peer.device_type in (1, 2):
+            self._explain("Phones Can't Be Trusted Automatically",
+                          WHY_NOT_A_PHONE)
+            return
+        session = self.app.service.new_session_id()
+        self._pairing.add(session)
+        self.toast(f"Asking {peer.device_name}…")
+        self.app.asyncio_thread.run_coroutine(
+            self.app.service.pair(peer, session),
+            lambda _result, _exc: None)  # reported through the events
+
+    def _explain(self, title: str, text: str) -> None:
+        dialog = Adw.AlertDialog.new(title, text)
+        dialog.add_response("ok", "OK")
+        dialog.set_close_response("ok")
+        dialog.present(self)
+
+    def _ask(self, session: str, dialog: Adw.AlertDialog, yes: str,
+             set_result: Callable[[bool], None]) -> None:
+        """A question about who the other side is. The answer that gives
+        something away is never the default and works after a moment."""
+        dialog.add_response("no", "Cancel")
+        dialog.add_response("yes", yes)
+        dialog.set_default_response("no")
+        dialog.set_close_response("no")
+        dialog.set_response_enabled("yes", False)
+
+        def enable() -> bool:
+            if session in self._questions:
+                dialog.set_response_enabled("yes", True)
+            return False
+
+        def answered(source: Adw.AlertDialog, result: Gio.AsyncResult) -> None:
+            answer = source.choose_finish(result) == "yes"
+            if self._questions.pop(session, None) is not None:
+                set_result(answer)
+
+        GLib.timeout_add(ACCEPT_DELAY_MS, enable)
+        self._questions[session] = (set_result, dialog)
+        self.present()
+        dialog.choose(self, None, answered)
+
+    def show_pair_request(self, session: str, request: PairRequest,
+                          set_result: Callable[[bool], None]) -> None:
+        name = request.device_name
+        dialog = Adw.AlertDialog.new(
+            f"Trust {name}?",
+            ("" if request.ours else f"{name} asks to be trusted. ")
+            + "Go to the other computer and compare the PIN there. If it is "
+            "the same, agree on both. From then on, files from it are saved "
+            "without asking, and it saves yours. You can undo this in "
+            "Preferences.")
+        dialog.set_extra_child(PinDisplay(request.pin))
+
+        def answer(agreed: bool) -> None:
+            if agreed:
+                self.toast(f"Waiting for {name} to agree as well")
+            else:
+                self._pairing.discard(session)
+            set_result(agreed)
+
+        self._ask(session, dialog, "Same PIN, Trust It", answer)
+        dialog.set_response_appearance("yes", Adw.ResponseAppearance.SUGGESTED)
+
+    def on_paired(self, session: str, device: TrustedDevice) -> None:
+        self._pairing.discard(session)
+        self.toast(f"{device.label} is now trusted")
+
+    def show_unproven(self, session: str, device: str, pin: str,
+                      set_result: Callable[[bool], None]) -> None:
+        """Sending to a name on the list, but it is not that device, or not
+        with the key it had."""
+        dialog = Adw.AlertDialog.new(
+            f"This May Not Be Your {device}",
+            f"You trust a device called {device}, but this one could not "
+            "prove to be it. It may have been set up anew, or be another "
+            "device with the same name. Nothing has been sent. Send only if "
+            "it shows this PIN:")
+        dialog.set_extra_child(PinDisplay(pin))
+        self._ask(session, dialog, "Send Anyway", set_result)
+        dialog.set_response_appearance(
+            "yes", Adw.ResponseAppearance.DESTRUCTIVE)
+
+    def on_trusted(self, session: str) -> None:
+        self._trusted.add(session)
+        if session in self._active:
+            self._active[session].trusted = True
+
+    def on_auto_accept(self, session: str, request: TransferRequest) -> None:
+        """A trusted device sends something: no question, only a row."""
+        self._trusted.add(session)
+        if request.files:
+            self._receiving_row(session, request, request.trusted.label)
+            self._active[session].trusted = True
 
     # ---------------------------------------------------- incoming request
 
@@ -1248,6 +1371,12 @@ class NearShareWindow(Adw.ApplicationWindow):
                      if p.device_name == request.device_name), 0)
         box.append(Badge(request.device_name, kind, size=52))
         box.append(PinDisplay(request.pin))
+        if request.unproven_name:
+            box.append(Gtk.Label(
+                label="You trust a device with this name, but this one could "
+                      "not prove to be it. Compare the PIN carefully.",
+                wrap=True, justify=Gtk.Justification.CENTER,
+                max_width_chars=32, css_classes=["warning", "heading"]))
         box.append(Gtk.Label(
             label="Accept only if the other device shows the same PIN.",
             wrap=True, justify=Gtk.Justification.CENTER, max_width_chars=32,
@@ -1300,14 +1429,18 @@ class NearShareWindow(Adw.ApplicationWindow):
         self._answer_tokens = {t: s for t, s in self._answer_tokens.items()
                                if s != session}
         if accepted and request.files:
-            kind = next((p.device_type for p in self.devices.peers.values()
-                         if p.device_name == request.device_name), 0)
-            self._add_row(session, _TransferRow(
-                self.transfers_group, request.device_name, True,
-                [f.name for f in request.files], request.total_size,
-                lambda _r: self._cancel(session), self._remove_row,
-                device_type=kind))
+            self._receiving_row(session, request, request.device_name)
         set_result(accepted)
+
+    def _receiving_row(self, session: str, request: TransferRequest,
+                       name: str) -> None:
+        kind = next((p.device_type for p in self.devices.peers.values()
+                     if p.device_name == request.device_name), 0)
+        self._add_row(session, _TransferRow(
+            self.transfers_group, name, True,
+            [f.name for f in request.files], request.total_size,
+            lambda _r: self._cancel(session), self._remove_row,
+            device_type=kind))
 
     def answer_request(self, token: str, accepted: bool) -> None:
         """Accept/Decline pressed on the notification rather than in the
@@ -1342,7 +1475,7 @@ class NearShareWindow(Adw.ApplicationWindow):
 
     # ------------------------------------------------------------- text
 
-    def show_text(self, device: str, text: str) -> None:
+    def show_text(self, session: str, device: str, text: str) -> None:
         dialog = Adw.AlertDialog.new(f"Text from {device}", "")
         # GTK's text cannot hold NUL, and ends at the first one.
         text = text.replace("\0", "")
@@ -1373,7 +1506,14 @@ class NearShareWindow(Adw.ApplicationWindow):
             elif response == "open":
                 Gtk.UriLauncher.new(link).launch(self, None, None)
 
-        self.present()
+        if session in self._trusted:
+            # Nobody was asked, so do not push the window in front either.
+            self._trusted.discard(session)
+            notification = Gio.Notification.new(f"Text from {device}")
+            notification.set_default_action("app.present")
+            self.app.send_notification("text-received", notification)
+        else:
+            self.present()
         dialog.choose(self, None, on_response)
 
     def _copy_to_clipboard(self, text: str) -> None:
@@ -1456,8 +1596,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
     """Device name, download folder and start-at-login."""
 
     def __init__(self, app: "NearShareApplication") -> None:
-        super().__init__(title="Preferences", content_width=440,
-                         content_height=420)
+        super().__init__(title="Preferences", content_width=460,
+                         content_height=620)
         self.app = app
         page = Adw.PreferencesPage()
         self.add(page)
@@ -1489,6 +1629,10 @@ class PreferencesDialog(Adw.PreferencesDialog):
         receiving.add(self.folder_row)
         page.add(receiving)
 
+        self._trusted_page = page
+        self._trusted_group: Adw.PreferencesGroup | None = None
+        self._show_trusted()
+
         if autostart.supported():
             startup = Adw.PreferencesGroup(title="Startup")
             self.autostart_row = Adw.SwitchRow(
@@ -1501,6 +1645,49 @@ class PreferencesDialog(Adw.PreferencesDialog):
                 "notify::active", self._on_autostart_toggled)
             startup.add(self.autostart_row)
             page.add(startup)
+
+    def _show_trusted(self) -> None:
+        """The trusted devices, each with a name to change and a button to
+        remove it."""
+        store = self.app.service.trust
+        devices = store.devices()
+        if self._trusted_group is None:
+            self._trusted_group = Adw.PreferencesGroup(title="Trusted devices")
+            self._trusted_page.add(self._trusted_group)
+            self._trusted_rows: list[Gtk.Widget] = []
+        for row in self._trusted_rows:
+            self._trusted_group.remove(row)
+        self._trusted_rows = []
+        self._trusted_group.set_description(
+            "The list was damaged and nobody is trusted now. Pair your "
+            "computers again." if store.damaged else
+            "Files from these computers are saved without asking. To add one, "
+            "right-click it in the window. Phones can't be added.")
+        for device in devices:
+            row = Adw.EntryRow(title=f"Paired as {_esc(device.name)}",
+                               show_apply_button=True)
+            row.set_text(device.label)
+            row.connect("apply", lambda r, key=device.key: store.rename(
+                key, r.get_text().strip() or device.name))
+            remove = Gtk.Button(icon_name="user-trash-symbolic",
+                                valign=Gtk.Align.CENTER, css_classes=["flat"],
+                                tooltip_text="Stop trusting this device")
+            label_widget(remove, f"Stop trusting {device.label}")
+
+            def on_remove(_button, key=device.key) -> None:
+                store.remove(key)
+                self._show_trusted()
+
+            remove.connect("clicked", on_remove)
+            row.add_suffix(remove)
+            self._trusted_group.add(row)
+            self._trusted_rows.append(row)
+        why = Adw.ActionRow(title="Why not phones?", activatable=True)
+        why.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
+        why.connect("activated", lambda _r: self.app.window._explain(
+            "Phones Can't Be Trusted Automatically", WHY_NOT_A_PHONE))
+        self._trusted_group.add(why)
+        self._trusted_rows.append(why)
 
     def _on_name_applied(self, row: Adw.EntryRow) -> None:
         name = row.get_text().strip()
@@ -1663,17 +1850,27 @@ class NearShareApplication(Adw.Application):
                 lambda w: getattr(w, method)(session, device, value)))
 
         return Events(
-            on_transfer_request=lambda request: self._on_transfer_request(
-                session, request),
+            on_transfer_request=lambda request: self._ask_window(
+                "show_transfer_request", session, request),
             on_progress=lambda _dev, done, total: self.progress.push(
                 session, (done, total)),
             on_complete=lambda dev, paths: finished(
                 "on_transfer_complete", dev, paths),
             on_error=lambda dev, err: finished("on_transfer_error", dev, err),
             on_text=lambda dev, text: idle(
-                self._with_window(lambda w: w.show_text(dev, text))),
+                self._with_window(lambda w: w.show_text(session, dev, text))),
             on_pin=lambda dev, pin: idle(
-                self._with_window(lambda w: w.on_pin(session, dev, pin))))
+                self._with_window(lambda w: w.on_pin(session, dev, pin))),
+            on_trusted=lambda _dev, _who: idle(
+                self._with_window(lambda w: w.on_trusted(session))),
+            on_auto_accept=lambda request: idle(
+                self._with_window(lambda w: w.on_auto_accept(session, request))),
+            on_unproven=lambda dev, pin: self._ask_window(
+                "show_unproven", session, dev, pin),
+            on_pair_request=lambda request: self._ask_window(
+                "show_pair_request", session, request),
+            on_paired=lambda device: idle(
+                self._with_window(lambda w: w.on_paired(session, device))))
 
     def do_open(self, files: list[Gio.File], _n_files: int,
                 _hint: str) -> None:
@@ -1790,21 +1987,16 @@ class NearShareApplication(Adw.Application):
                 fn(self.window)
         return call
 
-    async def _on_transfer_request(self, session: str,
-                                   request: TransferRequest) -> bool:
-        """Awaited on the asyncio thread inside InboundConnection; must
-        not return until the user (on the GTK thread) responds. See
-        asyncio_glue.bridge_future_to_asyncio for how the two threads
-        meet."""
+    async def _ask_window(self, method: str, session: str, *args: Any) -> bool:
+        """Awaited on the asyncio thread; returns once the person (on the
+        GTK thread) has answered. See asyncio_glue.bridge_future_to_asyncio
+        for how the two threads meet."""
         future, set_result = bridge_future_to_asyncio(self.asyncio_thread.loop)
-        idle(self._with_window(
-            lambda w: w.show_transfer_request(session, request, set_result)))
         if self.window is None:
-            # No window yet (the service started before activation):
-            # there's no dialog to drive a decision, so decline rather
-            # than hang the sender forever waiting on a UI that doesn't
-            # exist.
-            set_result(False)
+            # The service started before the window: nobody to ask, so no.
+            return False
+        idle(self._with_window(
+            lambda w: getattr(w, method)(session, *args, set_result)))
         return await future
 
 

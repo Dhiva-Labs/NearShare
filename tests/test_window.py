@@ -42,7 +42,9 @@ if SKIP is None:
     from nearshare.ui import app as app_mod, picker
     from nearshare.ui.nearby import identity
     from tests.test_hostile_peer import introduction
+    from nearshare.core.trust import TrustStore
     from tests.test_payload_routing import FakeSender
+    from tests.test_trust import Laptop
 
 TMP = Path(tempfile.mkdtemp(prefix="ns-window-"))
 
@@ -84,6 +86,21 @@ async def phone(port: int, name: str, source: str) -> "FakeSender":
 
 async def answer(sender: "FakeSender") -> int:
     return (await sender.recv_sharing_frame()).v1.connection_response.status
+
+
+def press(dialog, label: str) -> None:
+    def find(widget):
+        child = widget.get_first_child()
+        while child is not None:
+            if isinstance(child, Gtk.Button) and child.get_label() == label:
+                return child
+            if (found := find(child)) is not None:
+                return found
+            child = child.get_next_sibling()
+        return None
+
+    pump(0.3)
+    find(dialog).emit("clicked")
 
 
 def test_receive(app, outside: Outside) -> None:
@@ -255,6 +272,91 @@ def test_send(app, outside: Outside) -> None:
     print("send: PIN, declined, tried again, cancelled, unreachable")
 
 
+def test_trusted_device(app, outside: Outside) -> None:
+    window, port = app.window, app.service.port
+    laptop = Laptop("Asha's laptop")
+    sent = []
+    app.send_notification = lambda _id, n: sent.append(n)
+    try:
+        # Pairing: the dialog shows the PIN and does not agree by itself.
+        task = asyncio.run_coroutine_threadsafe(
+            laptop.connect(port, pair=True, peer="desk"), outside.loop)
+        wait_for(lambda: window._questions)
+        (_set, dialog), = window._questions.values()
+        assert dialog.get_default_response() == "no"
+        assert not dialog.get_response_enabled("yes")
+        wait_for(lambda: dialog.get_response_enabled("yes"))
+        pin = "".join(d.get_label() for d in dialog.get_extra_child()._digits)
+        assert pin == laptop.pins[0]
+        press(dialog, "Same PIN, Trust It")
+        wait_for(task.done)
+        wait_for(lambda: app.service.trust.devices())
+
+        # No question from now on; a row and a notification instead.
+        path = TMP / "trusted.txt"
+        path.write_text("hello")
+        assert outside.do(laptop.connect(port, [path])), laptop.errors
+        wait_for(lambda: window._completed)
+        assert not window._requests and not window._questions
+        assert window._completed[-1].paths[0].read_text() == "hello"
+        wait_for(lambda: sent)
+        window._clear_finished()
+
+        # In Preferences it can be renamed and removed.
+        dialog = app_mod.PreferencesDialog(app)
+        dialog.present(window)
+        pump(0.3)
+        row = dialog._trusted_rows[0]
+        assert row.get_text() == "Asha's laptop"
+        row.set_text("Asha")
+        row.emit("apply")
+        assert app.service.trust.devices()[0].label == "Asha"
+
+        # Somebody else with that name: a warning before anything is sent.
+        async def impostor() -> NearShareService:
+            mine = os.environ["XDG_RUNTIME_DIR"]
+            os.environ["XDG_RUNTIME_DIR"] = tempfile.mkdtemp(prefix="ns-peer-")
+            try:
+                fake = NearShareService("Asha", TMP / "impostor", Events())
+                fake.trust = TrustStore(TMP / "impostor.json")
+                fake.accept_while_hidden = True
+                await fake.start(visible=False)
+            finally:
+                os.environ["XDG_RUNTIME_DIR"] = mine
+            return fake
+
+        fake = outside.do(impostor())
+        window._start_send(Peer("i", "", "Asha", 3, "127.0.0.1", fake.port),
+                           [path])
+        (transfer,) = window._active.values()
+        wait_for(lambda: window._questions)
+        (_set, question), = window._questions.values()
+        press(question, "Cancel")
+        wait_for(lambda: transfer.finished)
+        assert "nothing was sent" in transfer.subtitle_label.get_label()
+        outside.do(fake.stop())
+        window._clear_finished()
+
+        remove = dialog._trusted_rows[0]
+        app.service.trust.remove(app.service.trust.devices()[0].key)
+        dialog._show_trusted()
+        assert remove not in dialog._trusted_rows
+        assert len(dialog._trusted_rows) == 1  # "Why not phones?"
+        dialog.force_close()
+    finally:
+        del app.send_notification
+    # Phones: an explanation instead of a promise.
+    window.update_peers({"p": Peer("p", "", "Pixel", 1, "127.0.0.1", 1)})
+    window._trust_device("p")
+    wait_for(lambda: window.get_visible_dialog() is not None)
+    assert not window._pairing
+    pump(0.3)
+    window.get_visible_dialog().force_close()
+    pump(0.4)
+    window.update_peers({})
+    print("trusted device: paired, accepted unasked, renamed, copied, removed")
+
+
 def test_many_devices_and_sizes(app) -> None:
     window = app.window
     for count in (1, 3, 40, 2, 0):
@@ -365,6 +467,7 @@ def main() -> int:
     test_receive_stopped_by_sender(app, outside)
     test_text(app, outside)
     test_send(app, outside)
+    test_trusted_device(app, outside)
     test_many_devices_and_sizes(app)
     test_send_window()
     test_second_start(app)
