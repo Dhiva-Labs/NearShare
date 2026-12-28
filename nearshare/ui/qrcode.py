@@ -1,7 +1,7 @@
 """A tiny, dependency-free QR Code encoder plus a GTK4 widget to draw it.
 
 We only need to encode short ``WIFI:...`` strings (see hotspot.py) for the
-"Direct mode" pairing flow, so this is deliberately not a general-purpose
+"Direct mode" pairing flow and the links in core/qr.py, so this is deliberately not a general-purpose
 QR library: it implements byte mode only, error-correction level L only,
 and versions 1-6 (up to 136 data bytes), which is enough headroom for any
 SSID/password we generate ourselves. Longer input raises ValueError with
@@ -22,7 +22,8 @@ from __future__ import annotations
 import gi
 
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gtk  # noqa: E402  (gi.require_version must run first)
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, Graphene, Gtk  # noqa: E402  (gi.require_version must run first)
 
 # ---------------------------------------------------------------- GF(256)
 #
@@ -398,52 +399,53 @@ def wifi_qr_payload(ssid: str, password: str) -> str:
     return f"WIFI:T:WPA;S:{esc(ssid)};P:{esc(password)};;"
 
 
-class QrCodeArea(Gtk.DrawingArea):
+class QrCodeArea(Gtk.Widget):
     """A square GTK widget that renders a QR code for arbitrary text."""
 
-    def __init__(self, text: str = "", **kwargs) -> None:
-        super().__init__(**kwargs)
+    __gtype_name__ = "NearShareQrCode"
+    SIZE = 220
+    QUIET_ZONE = 4  # modules of white around the code, part of the standard
+
+    def __init__(self, text: str = "", size: int = SIZE) -> None:
+        super().__init__(accessible_role=Gtk.AccessibleRole.IMG)
         self._matrix: list[list[bool]] | None = None
-        self.set_content_width(220)
-        self.set_content_height(220)
-        self.set_draw_func(self._draw)
-        if text:
-            self.set_text(text)
+        self.set_size_request(size, size)
+        self.update_property([Gtk.AccessibleProperty.LABEL],
+                             ["QR code"])
+        self.set_text(text)
 
     def set_text(self, text: str) -> None:
+        self.text = text
         try:
             self._matrix = make_qr_matrix(text) if text else None
         except ValueError:
             self._matrix = None
+        self.set_visible(self._matrix is not None)
         self.queue_draw()
 
-    def _draw(self, area: Gtk.DrawingArea, cr, width: int, height: int) -> None:
-        style = self.get_style_context()
-        light = style.get_color()
-        # Background: use the widget's foreground colour at low opacity
-        # so the quiet zone matches light/dark theme without a hardcoded
-        # white square that would clash with dark mode.
-        cr.set_source_rgba(light.red, light.green, light.blue, 0.05)
-        cr.rectangle(0, 0, width, height)
-        cr.fill()
-
+    def do_snapshot(self, snapshot: Gtk.Snapshot) -> None:
+        # Plain rectangles, black on white in either theme (cameras expect
+        # it), and whole pixels per module so that no seams show.
         if not self._matrix:
             return
-        size = len(self._matrix)
-        quiet = 4
-        modules = size + quiet * 2
-        scale = min(width, height) / modules
-        ox = (width - modules * scale) / 2
-        oy = (height - modules * scale) / 2
-
-        cr.set_source_rgba(1, 1, 1, 1)
-        cr.rectangle(ox, oy, modules * scale, modules * scale)
-        cr.fill()
-
-        cr.set_source_rgba(0, 0, 0, 1)
+        white, black = Gdk.RGBA(), Gdk.RGBA()
+        white.parse("white")
+        black.parse("black")
+        modules = len(self._matrix) + 2 * self.QUIET_ZONE
+        width, height = self.get_width(), self.get_height()
+        scale = max(1, int(min(width, height) / modules))
+        ox = (width - modules * scale) // 2
+        oy = (height - modules * scale) // 2
+        snapshot.append_color(white, Graphene.Rect().init(
+            ox, oy, modules * scale, modules * scale))
         for r, row in enumerate(self._matrix):
-            for c, dark in enumerate(row):
-                if dark:
-                    cr.rectangle(ox + (quiet + c) * scale,
-                                oy + (quiet + r) * scale, scale, scale)
-        cr.fill()
+            start = None
+            for c, dark in enumerate([*row, False]):
+                if dark and start is None:
+                    start = c
+                elif not dark and start is not None:
+                    snapshot.append_color(black, Graphene.Rect().init(
+                        ox + (self.QUIET_ZONE + start) * scale,
+                        oy + (self.QUIET_ZONE + r) * scale,
+                        (c - start) * scale, scale))
+                    start = None

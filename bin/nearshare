@@ -17,5 +17,8 @@ if [[ ! -x "$venv_python" ]]; then
     exit 1
 fi
 
-cd "$project_root"
+# Not `cd`: file names on the command line are relative to where the user is.
+# PYTHONSAFEPATH keeps Python from loading modules out of that directory.
+export PYTHONSAFEPATH=1
+export PYTHONPATH="$project_root${PYTHONPATH:+:$PYTHONPATH}"
 exec "$venv_python" -m nearshare.cli "$@"

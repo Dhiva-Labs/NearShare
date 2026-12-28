@@ -11,8 +11,8 @@ layout has its own place for the autostart entry:
     of that name exists in $SNAP_USER_DATA/.config/autostart. A confined
     snap cannot write ~/.config/autostart itself. snapd takes only the
     arguments from the entry's Exec line and runs the snap's own command.
-  * Flatpak: needs the Background portal, which is not wired up, so the
-    setting is not offered there.
+  * Flatpak: the desktop does it, asked through the background portal
+    (nearshare/ui/portal.py); nothing in this module applies.
 """
 
 from __future__ import annotations
@@ -40,14 +40,6 @@ X-GNOME-Autostart-enabled=true
 
 def _in_snap() -> bool:
     return bool(os.environ.get("SNAP"))
-
-
-def _in_flatpak() -> bool:
-    return Path("/.flatpak-info").exists()
-
-
-def supported() -> bool:
-    return not _in_flatpak()
 
 
 def entry_path() -> Path:

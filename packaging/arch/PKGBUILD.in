@@ -28,7 +28,7 @@ build() {
 
 check() {
   cd "NearShare-$pkgver"
-  for t in test_loopback test_payload_routing test_security test_single_instance; do
+  for t in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer test_trust test_names test_qr test_presence; do
     python -m "tests.$t"
   done
 }
@@ -41,7 +41,7 @@ package() {
   install -Dm755 debian/nearshare.wrapper "$pkgdir/usr/bin/nearshare"
   install -Dm644 -t "$pkgdir/usr/share/applications" data/*.desktop
   install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/scalable/apps" data/icons/dev.dhivalabs.nearshare.svg
-  install -Dm644 -t "$pkgdir/usr/share/nautilus-python/extensions" debian/extra/nearshare_menu.py
+  python -B -m nearshare.filemanager "$pkgdir/usr/share" /usr/bin/nearshare
   install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md docs/SHORTCUT.md
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

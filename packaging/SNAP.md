@@ -207,21 +207,23 @@ integration, use the `.deb` or a from-source install instead (see
 
 ## Known limitations of the snap specifically
 
-- **No Nautilus right-click integration.** `bin/nearshare install`'s
-  Nautilus script and the top-level context-menu extension both need to
-  write into `~/.local/share/nautilus*`, which a strictly-confined snap
-  can't do (see above) -- and even if it could, Nautilus (unless it's
-  the very same snap) has no straightforward way to exec into another
-  confined snap's binary for a script it's running. This is a hard
-  limitation of strict confinement, not a bug: **the `.deb`/source
-  install covers Nautilus integration; the snap does not, and can't.**
+- **The right-click item needs one command.** A strictly confined snap
+  cannot write into `~/.local/share/nautilus*` or any other file manager's
+  folder (see above). `nearshare menu-script | sh` does it from outside:
+  the snap only prints the script, the person's own shell runs it. The menu
+  item then starts `/snap/bin/nearshare.send`, which is an ordinary snap
+  command. The script leaves a note in `~/snap/nearshare/common`, so the app
+  knows not to suggest it again.
+- **No desktop entry for `nearshare.send`.** Up to 1.1.0 it had one with a
+  list of MIME types, to appear under "Open With"; that made NearShare the
+  default application for every type nothing else claims. The main entry
+  takes files (`%F`) but lists no types, which is enough for "Open With".
 - **`nearshare install`/`uninstall` mostly no-op**, per the dedicated
   section above.
 - **The GNOME custom-keybinding step is unaffected** -- `cli.py`'s
-  `_print_shortcut_commands` only *prints* a `gsettings` one-liner, it
-  never writes anything itself. If you bind the shortcut yourself, point
-  it at `nearshare.toggle`'s real path, e.g.
-  `/snap/bin/nearshare toggle` (not `/snap/bin/nearshare.gui`).
+  shortcut step finds the GNOME schema missing inside the sandbox and skips
+  itself. If you bind the shortcut yourself, point
+  it at `/snap/bin/nearshare toggle` (not `/snap/bin/nearshare.gui`).
 - **Direct-mode hotspot (`nmcli`) and BLE need a manual `snap connect`**
   the first time -- see [Local install](#local-install). Without them,
   `hotspot.py`/`ble.py`'s own error handling degrades gracefully (BLE
@@ -279,10 +281,19 @@ as-is (see [Build](#build)) and no SVG rejection was actually observed.
 ## What the snap does beyond the plain package
 
 - **Start at login.** The `gui` app declares
-  `autostart: nearshare-autostart.desktop`. Turning on *Start at login* in
-  Preferences writes that file to `$SNAP_USER_DATA/.config/autostart/`,
+  `autostart: nearshare-autostart.desktop`. Turning on *Start when I log in* in
+  the settings writes that file to `$SNAP_USER_DATA/.config/autostart/`,
   and snapd's session agent then runs `nearshare.gui --background` at
   login. A confined snap cannot write `~/.config/autostart` itself.
+- **Notifications and the icon in the top bar.** A strict snap cannot own a
+  name on the session bus without a `dbus` slot, which needs a review by the
+  store. NearShare does without: it talks to `org.freedesktop.Notifications`
+  itself (`desktop` interface) and registers its StatusNotifierItem under the
+  connection's unique name with the object paths `/StatusNotifierItem` and
+  `/StatusNotifierItem/menu` (`desktop-legacy`). Both interfaces come with
+  the `gnome` extension and are connected by themselves. A second start finds
+  the running app through the control socket. Up to 1.1 the snap asked for a
+  bus name that GTK does not accept, so it never showed a notification.
 - **Compiled bytecode.** The image is read-only, so Python cannot write
   `__pycache__` at run time. The build compiles the app with
   `--invalidation-mode unchecked-hash`; without it every launch recompiled

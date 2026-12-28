@@ -29,6 +29,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from . import filemanager
 from .core.mdns import Peer
 from .core.service import control_socket_path
 
@@ -47,7 +48,7 @@ NO_PEERS_MSG = ("No nearby devices found. On the target device, open Quick "
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BIN_SCRIPT = PROJECT_ROOT / "bin" / "nearshare"
 DESKTOP_DIR = PROJECT_ROOT / "data"
-NAUTILUS_SCRIPT_NAME = "Send with NearShare"
+NAUTILUS_SCRIPT_NAME = filemanager.LABEL
 
 
 def _desktop_file_names() -> list[str]:
@@ -59,7 +60,6 @@ def _desktop_file_names() -> list[str]:
     check vacuously true."""
     names = sorted(p.name for p in DESKTOP_DIR.glob("*.desktop"))
     return names or ["dev.dhivalabs.nearshare.desktop",
-                     "nearshare-send.desktop",
                      "nearshare-toggle.desktop"]
 
 
@@ -84,7 +84,9 @@ def _control_request(req: dict[str, Any],
                 break
             buf += chunk
         return json.loads(buf) if buf else {"error": "empty response"}
-    except OSError as exc:
+    except TimeoutError:
+        return {"error": "the running app did not answer"}
+    except (OSError, ValueError) as exc:
         return {"error": str(exc)}
     finally:
         sock.close()
@@ -112,7 +114,7 @@ def _notify(summary: str, body: str) -> None:
         subprocess.run(["notify-send", summary, body], check=False,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=2)
-    except OSError:
+    except (OSError, subprocess.SubprocessError):
         pass
 
 
@@ -131,6 +133,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if resp.get("port") is not None:
         print(f"  listening   : port {resp['port']}")
     print(f"  peers seen  : {resp.get('peers', 0)}")
+    print(f"  bluetooth   : {resp.get('ble', '?')}")
     return 0
 
 
@@ -214,7 +217,7 @@ def cmd_rename(args: argparse.Namespace) -> int:
         return 1
     names.remember(ip, args.name, manual=True)
     print(f"{ip} will now show as {args.name!r}")
-    print("Reopen the send picker (or restart the app) to see it.")
+    print("NearShare shows it from the next time it finds the device.")
     return 0
 
 
@@ -242,6 +245,11 @@ def cmd_gui(args: argparse.Namespace) -> int:
     argv = [sys.executable, "-m", "nearshare"]
     if getattr(args, "background", False):
         argv.append("--background")
+    files, missing = _resolve_files(getattr(args, "files", []))
+    if missing:
+        print(_unsendable(missing), file=sys.stderr)
+    if files:
+        argv += ["--", *files]
     os.execv(sys.executable, argv)
     return 0  # pragma: no cover - unreachable, execv replaces the process
 
@@ -260,118 +268,138 @@ def _resolve_files(paths: list[str]) -> tuple[list[str], list[str]]:
     return found, missing
 
 
+def _unsendable(paths: list[str]) -> str:
+    folders = [p for p in paths if Path(p).expanduser().is_dir()]
+    if folders:
+        return (f"Folders can't be sent: {', '.join(folders)}. Compress "
+                "them into a .zip first.")
+    return f"No such file(s): {', '.join(paths)}"
+
+
 def cmd_send(args: argparse.Namespace) -> int:
     files, missing = _resolve_files(args.files)
     if missing:
-        print(f"No such file(s): {', '.join(missing)}", file=sys.stderr)
+        print(_unsendable(missing), file=sys.stderr)
         return 1
-
     status = _control_request({"cmd": "status"})
-    if status is not None:
-        return _send_via_socket(files, args.to, args.json)
-    return asyncio.run(_send_ephemeral(files, args.to))
-
-
-def _send_via_socket(files: list[str], to: str | None,
-                     as_json: bool) -> int:
-    peer_name = to
-    if not peer_name:
-        presp = _control_request({"cmd": "peers"})
-        peers = (presp or {}).get("peers", [])
-        if not peers:
-            print(NO_PEERS_MSG, file=sys.stderr)
-            return 2
-        if len(peers) > 1:
-            print("Multiple devices found; pick one with --to:")
-            for p in peers:
-                print(f"  {p['name']}")
-            return 2
-        peer_name = peers[0]["name"]
-
-    resp = _control_request({"cmd": "send", "peer": peer_name,
-                             "files": files})
-    if resp is None:
-        return _not_running()
-    if as_json:
-        print(json.dumps(resp))
-        return 1 if "error" in resp else 0
-    if "error" in resp:
-        print(f"Send failed: {resp['error']}", file=sys.stderr)
-        return 1
-    print(f"Sent to {resp.get('sent_to', peer_name)}. Check that device's "
-         "screen — it shows the PIN so you can confirm the transfer.")
-    return 0
-
-
-async def _wait_for_peer(service: "Any", to: str | None) -> Peer | None:
-    """Poll the service's mDNS browser for up to PEER_WAIT_TIMEOUT seconds.
-    Returns the matching/only peer, or None (ambiguous or none found)."""
-    loop = asyncio.get_event_loop()
-    deadline = loop.time() + PEER_WAIT_TIMEOUT
-    while loop.time() < deadline:
-        if to:
-            peer = service._match_peer(to)
-            if peer is not None:
-                return peer
-        elif service.browser.peers:
-            peers = list(service.browser.peers.values())
-            return peers[0] if len(peers) == 1 else None
-        await asyncio.sleep(0.3)
-    return None
-
-
-async def _send_ephemeral(files: list[str], to: str | None) -> int:
-    """No app is running: start just enough of the service in-process to
-    browse for peers and send directly, then tear it down."""
-    from .core.connection import Events, OutboundConnection
-    from .core.service import NearShareService
-
-    service = NearShareService()
-    print(f"{NOT_RUNNING_MSG}; looking for nearby devices as "
-         f"{service.device_name!r} (waiting up to "
-         f"{int(PEER_WAIT_TIMEOUT)}s)...")
-    await service.browser.start()
+    if status is not None and "error" in status:
+        status = None
     try:
-        peer = await _wait_for_peer(service, to)
-        if peer is None:
-            if to:
-                print(f"No device matching {to!r} found. On the target "
-                     "device, open Quick Share's receive screen (or the "
-                     "share sheet).", file=sys.stderr)
-            elif len(service.browser.peers) > 1:
-                print("Multiple devices found; pick one with --to:")
-                for p in service.browser.peers.values():
-                    print(f"  {p.device_name}")
-            else:
-                print(NO_PEERS_MSG, file=sys.stderr)
-            return 2
+        return asyncio.run(_send(files, args.to, args.json, status))
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
 
-        print(f"Found {peer.device_name!r} at {peer.host}:{peer.port}; "
-             "connecting...")
-        errors: list[str] = []
-        events = Events(on_error=lambda dev, err: errors.append(err))
-        paths = [Path(f) for f in files]
-        conn = OutboundConnection(peer.host, peer.port, events,
-                                  service.device_name, paths)
-        run_task = asyncio.create_task(conn.run())
-        pin_shown = False
-        while not run_task.done():
-            if conn.pin and not pin_shown:
-                print(f"PIN: {conn.pin} — confirm it matches the "
-                     f"other device's screen to complete the transfer.")
-                pin_shown = True
-            await asyncio.sleep(0.2)
-        await run_task
-        if errors:
-            print(f"Send failed: {errors[0]}", file=sys.stderr)
-            return 1
-        print(f"Sent {len(paths)} file(s) to {peer.device_name}.")
-        return 0
-    except Exception as exc:  # surfaced as a clean CLI error, not a trace
-        print(f"Send failed: {exc}", file=sys.stderr)
-        return 1
+
+def _pick_peer(peers: list[Peer], to: str | None) -> tuple[Peer | None, list[Peer]]:
+    """The device to send to, and the candidates if that is ambiguous."""
+    if not to:
+        return (peers[0], []) if len(peers) == 1 else (None, peers)
+    needle = to.lower()
+    exact = [p for p in peers if needle in (
+        p.device_name.lower(), p.host, p.instance.lower(),
+        p.endpoint_id.lower())]
+    found = exact or [p for p in peers if needle in p.device_name.lower()]
+    return (found[0], []) if len(found) == 1 else (None, found)
+
+
+async def _find_peer(to: str | None, running: bool,
+                     say) -> tuple[Peer | None, list[Peer]]:
+    """Look for the device: once in the running app's list, else with a
+    browser of our own for up to PEER_WAIT_TIMEOUT seconds."""
+    if running:
+        resp = await asyncio.to_thread(_control_request, {"cmd": "peers"})
+        return _pick_peer([
+            Peer(instance=p.get("instance", ""), endpoint_id="",
+                 device_name=p["name"], device_type=p.get("type", 0),
+                 host=p["host"], port=p["port"])
+            for p in (resp or {}).get("peers", [])], to)
+
+    from .core.mdns import Browser
+    say(f"{NOT_RUNNING_MSG}; looking for nearby devices (waiting up to "
+        f"{int(PEER_WAIT_TIMEOUT)}s)...")
+    changed = asyncio.Event()
+    browser = Browser(on_change=lambda _peers: changed.set())
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + PEER_WAIT_TIMEOUT
+    await browser.start()
+    try:
+        while (left := deadline - loop.time()) > 0:
+            changed.clear()
+            peer, candidates = _pick_peer(list(browser.peers.values()), to)
+            if peer is not None:
+                return peer, []
+            if len(candidates) > 1:
+                return None, candidates
+            try:
+                await asyncio.wait_for(changed.wait(), left)
+            except (asyncio.TimeoutError, TimeoutError):
+                break
+        return None, []
     finally:
-        await service.browser.stop()
+        await browser.stop()
+
+
+async def _send(files: list[str], to: str | None, as_json: bool,
+                status: dict[str, Any] | None) -> int:
+    """Send from this process, whether or not the app is running: asking
+    the app to do it would leave nothing to show the PIN with."""
+    from .core.connection import Events, OutboundConnection, describe_error
+    from .core.service import default_device_name
+    from .core.trust import TrustStore
+    from .ui import prefs
+
+    def say(message: str) -> None:
+        if not as_json:
+            print(message, flush=True)
+
+    def fail(message: str, code: int) -> int:
+        if as_json:
+            print(json.dumps({"error": message}))
+        else:
+            print(message, file=sys.stderr)
+        return code
+
+    try:
+        peer, candidates = await _find_peer(to, status is not None, say)
+    except OSError as exc:
+        return fail(f"Cannot look for devices: {describe_error(exc)}", 1)
+    if peer is None:
+        if candidates:
+            return fail("Multiple devices found; pick one with --to:\n"
+                        + "\n".join(f"  {p.device_name}  ({p.host})"
+                                    for p in candidates), 2)
+        return fail(f"No device matching {to!r} found. On the target device, "
+                    "open Quick Share's receive screen (or the share sheet)."
+                    if to else NO_PEERS_MSG, 2)
+
+    say(f"Connecting to {peer.device_name!r} at {peer.host}...")
+    pins: list[str] = []
+
+    def on_pin(_device: str, pin: str) -> None:
+        pins.append(pin)
+        say(f"PIN: {pin} — accept on the other device if it shows the same.")
+
+    name = ((status or {}).get("device_name") or prefs.device_name()
+            or default_device_name())
+    events = Events(
+        on_pin=on_pin,
+        on_trusted=lambda _device, who: say(
+            f"This is {who.label}, a trusted device."))
+    conn = OutboundConnection(peer.host, peer.port, events, name,
+                              [Path(f) for f in files],
+                              peer_name=peer.device_name, trust=TrustStore())
+    try:
+        await conn.run()
+    except Exception as exc:
+        return fail(f"Send failed: {describe_error(exc)}", 1)
+    if as_json:
+        print(json.dumps({"ok": True, "sent_to": peer.device_name,
+                          "pin": pins[0] if pins else None}))
+    else:
+        print(f"Sent {len(files)} file{'' if len(files) == 1 else 's'} to "
+              f"{peer.device_name}.")
+    return 0
 
 
 # --------------------------------------------------------------- install
@@ -512,32 +540,13 @@ def _uninstall_desktop_files() -> None:
         _update_desktop_database(apps_dir)
 
 
-_NAUTILUS_SCRIPT_TEMPLATE = """#!/usr/bin/env bash
-# Installed by `nearshare install` -- re-run install to update, don't
-# hand-edit (your changes would just be overwritten next install).
-#
-# Nautilus runs this with the user's selection in
-# $NAUTILUS_SCRIPT_SELECTED_FILE_PATHS, one absolute path per line.
-set -euo pipefail
-
-files=()
-while IFS= read -r line; do
-    [[ -n "$line" ]] && files+=("$line")
-done <<< "${{NAUTILUS_SCRIPT_SELECTED_FILE_PATHS:-}}"
-
-if [[ ${{#files[@]}} -eq 0 ]]; then
-    exit 0
-fi
-
-exec "{nearshare_bin}" send-picker "${{files[@]}}"
-"""
-
-
 _ICON_NAME = "dev.dhivalabs.nearshare.svg"
 _ICON_SOURCE = PROJECT_ROOT / "data" / "icons" / _ICON_NAME
 # Desktop files from older installs that current data/ no longer ships;
 # cleaned up on install and uninstall.
-_LEGACY_DESKTOP_FILES = ("nearshare.desktop",)
+# "nearshare-send" claimed file types and so became what opened them; with
+# the entry gone, associations with it in mimeapps.list have no effect.
+_LEGACY_DESKTOP_FILES = ("nearshare.desktop", "nearshare-send.desktop")
 
 
 def _icon_dest() -> Path:
@@ -581,42 +590,6 @@ def _remove_legacy_desktop_files() -> None:
             print(f"  removed legacy {dest}")
 
 
-# A nautilus-python extension gives a TOP-LEVEL context-menu item (the
-# Scripts submenu is the best plain scripts can do). Requires the distro
-# package `python3-nautilus`; installing the file without it is harmless.
-_NAUTILUS_EXTENSION_TEMPLATE = '''"""Top-level "Send with NearShare" context-menu item for Nautilus.
-
-Installed by `nearshare install`. Requires the python3-nautilus package
-(apt). Nautilus loads this from ~/.local/share/nautilus-python/extensions.
-"""
-import subprocess
-from urllib.parse import unquote, urlparse
-
-from gi.repository import GObject, Nautilus
-
-
-class NearShareMenu(GObject.GObject, Nautilus.MenuProvider):
-    def get_file_items(self, files):
-        paths = []
-        for f in files:
-            if f.get_uri_scheme() != "file" or f.is_directory():
-                return []
-            paths.append(unquote(urlparse(f.get_uri()).path))
-        if not paths:
-            return []
-        item = Nautilus.MenuItem(
-            name="NearShareMenu::send",
-            label="Send with NearShare",
-            tip="Send the selected files to a nearby device")
-        item.connect("activate", self._activate, paths)
-        return [item]
-
-    def _activate(self, _item, paths):
-        subprocess.Popen(["{launcher}", "send-picker", *paths],
-                         start_new_session=True)
-'''
-
-
 def _nautilus_extensions_dir() -> Path:
     return _xdg_data_home() / "nautilus-python" / "extensions"
 
@@ -635,8 +608,7 @@ def _install_nautilus_extension() -> None:
     ext_dir = _nautilus_extensions_dir()
     ext_dir.mkdir(parents=True, exist_ok=True)
     dest = ext_dir / "nearshare_menu.py"
-    content = _NAUTILUS_EXTENSION_TEMPLATE.replace(
-        "{launcher}", str(_installed_bin_path()))
+    content = filemanager.nautilus_extension(_own_command())
     if dest.exists() and dest.read_text() == content:
         print(f"  extension already in place: {dest}")
     else:
@@ -665,8 +637,7 @@ def _install_nautilus_script() -> None:
     scripts_dir = _nautilus_scripts_dir()
     scripts_dir.mkdir(parents=True, exist_ok=True)
     dest = scripts_dir / NAUTILUS_SCRIPT_NAME
-    content = _NAUTILUS_SCRIPT_TEMPLATE.format(
-        nearshare_bin=_installed_bin_path())
+    content = filemanager.nautilus_script(_own_command())
     already_current = (dest.exists() and dest.read_text() == content and
                        os.access(dest, os.X_OK))
     if already_current:
@@ -687,6 +658,90 @@ def _uninstall_nautilus_script() -> None:
              "nautilus -q")
     else:
         print(f"  {dest} not present (already removed)")
+
+
+def _own_command() -> filemanager.Command:
+    return filemanager.launcher_command(str(_installed_bin_path()))
+
+
+def _install_other_file_managers() -> None:
+    for program, (name, content, mode) in filemanager.other_managers(
+            _own_command()).items():
+        if shutil.which(program) is None:
+            continue
+        dest = _xdg_data_home() / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content)
+        dest.chmod(mode)
+        print(f"  installed {dest}")
+
+
+def _uninstall_other_file_managers() -> None:
+    for name, _content, _mode in filemanager.other_managers(
+            _own_command()).values():
+        dest = _xdg_data_home() / name
+        if dest.exists():
+            dest.unlink()
+            print(f"  removed {dest}")
+
+
+# --------------------------------------------- right-click in a sandbox
+
+def _in_flatpak() -> bool:
+    return Path("/.flatpak-info").exists()
+
+
+def _menu_marker() -> Path | None:
+    """Where the menu script leaves a note the sandboxed app can read."""
+    if _in_snap() and os.environ.get("SNAP_USER_COMMON"):
+        return Path(os.environ["SNAP_USER_COMMON"]) / "right-click-menu"
+    if _in_flatpak():
+        return _xdg_data_home() / "nearshare" / "right-click-menu"
+    return None
+
+
+def menu_script_command() -> str:
+    """What to type in a terminal to add the right-click menu item."""
+    if _in_flatpak():
+        return f"flatpak run {filemanager.FLATPAK_ID} menu-script | sh"
+    return f"{os.environ.get('SNAP_INSTANCE_NAME') or 'nearshare'} menu-script | sh"
+
+
+def cmd_menu_script(args: argparse.Namespace) -> int:
+    """Print a script for the person to run outside the sandbox."""
+    if _in_flatpak():
+        command = filemanager.flatpak_command()
+    elif _in_snap():
+        name = os.environ.get("SNAP_INSTANCE_NAME") or "nearshare"
+        command = filemanager.Command((f"/snap/bin/{name}.send",))
+    else:
+        print("This is only needed for the snap and the Flatpak. Here, run: "
+              "nearshare install", file=sys.stderr)
+        return 1
+    marker = _menu_marker()
+    sys.stdout.write(filemanager.menu_script(
+        command, str(marker) if marker else None, menu_script_command(),
+        remove=args.remove))
+    return 0
+
+
+def cmd_fix_defaults(_args: argparse.Namespace) -> int:
+    """Stop NearShare from being what opens a file."""
+    if _in_snap() or _in_flatpak():
+        print("Your list of default applications is outside the sandbox. "
+              "Run this instead:\n    " + menu_script_command(),
+              file=sys.stderr)
+        return 1
+    _remove_wrong_defaults()
+    return 0
+
+
+def _remove_wrong_defaults() -> None:
+    changed = filemanager.remove_wrong_defaults()
+    for path in changed:
+        print(f"  NearShare no longer opens files by default ({path})")
+    if not changed:
+        print("  NearShare is not set to open any file type")
 
 
 # ---------------------------------------------------- GNOME shortcut
@@ -905,7 +960,10 @@ def bound_shortcut_accelerator() -> str | None:
 
 
 def _wanted_shortcut_command() -> str:
-    return f"{_installed_bin_path()} toggle"
+    launcher = {"system": _SYSTEM_LAUNCHER,
+                "snap": Path("/snap/bin/nearshare")}.get(
+                    _install_layout(), _installed_bin_path())
+    return f"{launcher} toggle"
 
 
 def _bind_shortcut(key: str | None = None) -> None:
@@ -1086,8 +1144,17 @@ def integration_status() -> dict[str, Any]:
     shortcut_fixable = _gsettings_available()
     home_fixable = not snap
     nautilus_fixable = not snap
-    if snap:
-        complete = launcher_on_path and (shortcut or not shortcut_fixable)
+    sandboxed = snap or _in_flatpak()
+    if sandboxed:
+        marker = _menu_marker()
+        nautilus = marker is not None and marker.exists()
+        nautilus_fixable = False
+    if _in_flatpak():
+        # The Flatpak's launcher and entries are its own business.
+        launcher_on_path = desktop_entries = True
+        home_fixable = shortcut_fixable = False
+    if sandboxed:
+        complete = nautilus and launcher_on_path and (shortcut or not shortcut_fixable)
     else:
         complete = launcher_on_path and desktop_entries and nautilus and shortcut
     anything_fixable = ((not shortcut and shortcut_fixable) or
@@ -1103,6 +1170,7 @@ def integration_status() -> dict[str, Any]:
             "shortcut_fixable": shortcut_fixable,
             "home_fixable": home_fixable,
             "nautilus_fixable": nautilus_fixable,
+            "menu_command": menu_script_command() if sandboxed else None,
             "anything_fixable": anything_fixable,
             "complete": complete}
 
@@ -1123,10 +1191,8 @@ def _install_snap(shortcut: bool, key: str | None) -> int:
     else:
         print("  --no-shortcut passed; leaving any existing binding alone")
     print("\nInstall complete for everything possible from inside the snap.")
-    print("For right-click \"Send with NearShare\" in Files, install the "
-         "Debian package instead:")
-    print("    sudo add-apt-repository ppa:dhiva-labs/apps")
-    print("    sudo apt install nearshare")
+    print(f"For \"{filemanager.LABEL}\" in the right-click menu, run:")
+    print(f"    {menu_script_command()}")
     return 0
 
 
@@ -1167,6 +1233,7 @@ def _install_system(shortcut: bool, key: str | None) -> int:
         print("  NOTE: the Files right-click extension is missing; "
               "reinstall the package, and make sure python3-nautilus is "
               "installed, then restart Files (nautilus -q)")
+    _fs_step(_remove_wrong_defaults)
     print(f"[2/2] Keyboard shortcut ({accelerator_label(key or DEFAULT_SHORTCUT_BINDING)}"
          " -> toggle visibility)")
     if shortcut:
@@ -1185,10 +1252,12 @@ def _install_full(shortcut: bool, key: str | None) -> int:
     _fs_step(_remove_legacy_desktop_files)
     _fs_step(_install_desktop_files)
     _fs_step(_install_icon)
+    _fs_step(_remove_wrong_defaults)
     print("[3/5] Nautilus \"Send with NearShare\" script (Scripts submenu)")
     _fs_step(_install_nautilus_script)
-    print("[4/5] Nautilus top-level right-click item (extension)")
+    print("[4/5] Right-click item in Files, Nemo, Dolphin and Thunar")
     _fs_step(_install_nautilus_extension)
+    _fs_step(_install_other_file_managers)
     print(f"[5/5] Keyboard shortcut ({accelerator_label(key or DEFAULT_SHORTCUT_BINDING)}"
          " -> toggle visibility)")
     if shortcut:
@@ -1256,6 +1325,7 @@ def _uninstall_full() -> int:
     _fs_step(_uninstall_nautilus_script)
     print("[4/5] Nautilus extension")
     _fs_step(_uninstall_nautilus_extension)
+    _fs_step(_uninstall_other_file_managers)
     print("[5/5] Keyboard shortcut")
     _unbind_shortcut()
     print("\nUninstall complete.")
@@ -1290,11 +1360,12 @@ def cmd_send_picker(args: argparse.Namespace) -> int:
     terminal attached and whether or not the main GUI app is running."""
     files, missing = _resolve_files(args.files)
     if missing:
-        print(f"No such file(s): {', '.join(missing)}", file=sys.stderr)
-    if not files:
-        return 1
+        print(_unsendable(missing), file=sys.stderr)
+    # Started from a file manager there is no terminal to read that in, so
+    # the window opens in any case and says what cannot be sent.
     from .ui.picker import main as picker_main
-    return picker_main(files)
+    return picker_main(files + [str(Path(m).expanduser().absolute())
+                                for m in missing])
 
 
 # ------------------------------------------------------------------- main
@@ -1344,6 +1415,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--background", action="store_true",
                    help="start without showing the window (what Start at "
                         "login uses); does nothing if already running")
+    p.add_argument("files", nargs="*", metavar="FILE",
+                   help="files to have ready to send")
     p.set_defaults(func=cmd_gui)
 
     p = sub.add_parser(
@@ -1384,6 +1457,22 @@ def build_parser() -> argparse.ArgumentParser:
                     "run directly too.")
     p.add_argument("files", nargs="+", help="file(s) to send")
     p.set_defaults(func=cmd_send_picker)
+
+    p = sub.add_parser(
+        "menu-script",
+        help="print a script that adds the right-click item (snap, Flatpak)",
+        description="The snap and the Flatpak cannot add to a file "
+                    "manager's menu from their sandbox. This prints a shell "
+                    "script that does; run it with: "
+                    "nearshare menu-script | sh")
+    p.add_argument("--remove", action="store_true",
+                   help="print the script that takes the item away again")
+    p.set_defaults(func=cmd_menu_script)
+
+    p = sub.add_parser(
+        "fix-defaults",
+        help="stop files from opening with NearShare on a double click")
+    p.set_defaults(func=cmd_fix_defaults)
 
     p = sub.add_parser(
         "install",

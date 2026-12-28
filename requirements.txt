@@ -1,0 +1,6 @@
+# What NearShare needs from PyPI at run time, for a source checkout and the
+# snap. The .deb, .rpm and Arch packages use the distribution's own copies;
+# the Flatpak pins its wheels in packaging/flatpak/.
+cryptography==51.0.1
+protobuf==7.37.1
+zeroconf==0.154.1

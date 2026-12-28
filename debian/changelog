@@ -1,3 +1,27 @@
+nearshare (1.2.0~noble1) noble; urgency=medium
+
+  * NearShare no longer becomes the default application for file types
+    nothing else claims.
+  * "Send with NearShare" in the right-click menu of Files, Nemo, Dolphin
+    and Thunar.
+  * Computers with long names did not appear on phones: names are now kept
+    within the 32 bytes Android accepts.
+  * New main window with the nearby devices around this computer; files can
+    be pasted, opened with NearShare, and sent again after a failure.
+  * Trust another computer with NearShare 1.2 after comparing the PIN once.
+  * Requests appear in the window or as one notification instead of a
+    dialog; settings are pages of the window; an icon in the top bar while
+    NearShare keeps running in the background, which is now a setting.
+  * Send to a phone with a QR code.
+  * The window adapts to every tile; one entry in the app grid.
+  * Follow the computer to another network without a restart; receive files
+    with long names in any script; report every failed transfer.
+  * The Ctrl+Alt+N shortcut works with this package.
+  * Check what other devices send more strictly.
+  * See CHANGELOG.md for the full list.
+
+ -- Dhivakar R <dhivakar1010@gmail.com>  Tue, 29 Dec 2026 00:40:00 +0530
+
 nearshare (1.1.0~noble1) noble; urgency=medium
 
   * Redesigned main window: click a device or drop files on it to send,

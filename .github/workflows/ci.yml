@@ -71,7 +71,7 @@ jobs:
       - name: Install dependencies and generate the protobuf bindings
         run: |
           python -m venv .venv
-          .venv/bin/pip install zeroconf protobuf cryptography grpcio-tools
+          .venv/bin/pip install -r requirements.txt -r requirements-build.txt
           bash tools/genproto.sh .venv/bin/python
 
       - name: Native extensions are built for this architecture
@@ -146,7 +146,13 @@ jobs:
           test "$(dpkg-deb -f "$deb" Architecture)" = all
           dpkg-deb -c "$deb" | grep -E ' \./usr/bin/nearshare$'
           # pre-generated protobuf bindings must be inside the package
-          test "$(dpkg-deb -c "$deb" | grep -c '_pb2\.py$')" -eq 7
+          test "$(dpkg-deb -c "$deb" | grep -c '_pb2\.py$')" -eq 8
+          # An entry that lists types becomes what opens them.
+          dpkg-deb -x "$deb" "$RUNNER_TEMP/unpacked"
+          if grep -r '^MimeType' "$RUNNER_TEMP/unpacked/usr/share/applications"; then exit 1; fi
+          # One entry in the app grid; helpers are hidden.
+          test "$(grep -L '^NoDisplay=true' "$RUNNER_TEMP"/unpacked/usr/share/applications/*.desktop | wc -l)" -eq 1
+          test -f "$RUNNER_TEMP/unpacked/usr/share/nautilus-python/extensions/nearshare_menu.py"
 
       - name: Install the .deb
         run: |
@@ -196,7 +202,7 @@ jobs:
           cp -r tests "$RUNNER_TEMP/pkgtests/tests"
           cd "$RUNNER_TEMP/pkgtests"
           export PYTHONPATH=/usr/share/nearshare
-          for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control; do
+          for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer test_trust test_names test_qr test_presence; do
             echo "::group::tests.$m"
             python3 -m "tests.$m"
             echo "::endgroup::"
@@ -220,6 +226,29 @@ jobs:
           export XDG_RUNTIME_DIR
           xvfb-run -a -s '-screen 0 1280x1024x24 -ac' \
             dbus-run-session -- python3 gui-smoke.py
+
+      # Receiving, sending, cancelling and a second start, through the real
+      # window and over real connections on this machine.
+      - name: Drive the window
+        env:
+          # A crash must say where, and nothing may be lost with it.
+          PYTHONFAULTHANDLER: '1'
+          PYTHONUNBUFFERED: '1'
+        run: |
+          set -o pipefail
+          cd "$RUNNER_TEMP/pkgtests"
+          export PYTHONPATH=/usr/share/nearshare GSK_RENDERER=cairo GDK_BACKEND=x11
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          export XDG_RUNTIME_DIR
+          xvfb-run -a -s '-screen 0 1280x1024x24 -ac' \
+            dbus-run-session -- python3 -m tests.test_window | tee window.txt
+          grep -F "WINDOW TESTS PASSED" window.txt
+          python3 -m tests.test_topbar | tee topbar.txt
+          grep -F "TOP BAR TESTS PASSED" topbar.txt
+          # The sizes people tile windows to, with small and large text.
+          xvfb-run -a -s '-screen 0 2100x1200x24 -ac' \
+            dbus-run-session -- python3 -m tests.test_layout | tee layout.txt
+          grep -F "LAYOUT TESTS PASSED" layout.txt
 
       - uses: actions/upload-artifact@v7
         with:
@@ -323,6 +352,11 @@ jobs:
           # the build's pip is carried along.
           ls "$RUNNER_TEMP"/squashfs/app/nearshare/__pycache__/cli.*.pyc
           grep -F 'autostart: nearshare-autostart.desktop' "$RUNNER_TEMP/squashfs/meta/snap.yaml"
+          # One desktop entry, which takes files but claims no types: an
+          # entry that lists types becomes what opens them.
+          test "$(ls "$RUNNER_TEMP/squashfs/meta/gui" | grep '\.desktop$')" = gui.desktop
+          grep -E '^Exec=.* %F$' "$RUNNER_TEMP/squashfs/meta/gui/gui.desktop"
+          if grep '^MimeType' "$RUNNER_TEMP/squashfs/meta/gui/gui.desktop"; then exit 1; fi
           test ! -e "$RUNNER_TEMP/squashfs/usr/sbin/NetworkManager"
           test -z "$(find "$RUNNER_TEMP/squashfs" -type d -name pip -path '*site-packages*')"
 
@@ -343,6 +377,12 @@ jobs:
           # snap. It cannot reach NetworkManager until the interface is
           # connected, so only its own start-up is checked.
           snap run --shell nearshare -c 'nmcli --version'
+          # File names on the command line are relative to the caller's
+          # folder, and the script for the right-click menu is valid shell.
+          cd "$HOME" && touch relative.txt
+          snap run nearshare send relative.txt --to nobody-here 2>&1 | tee "$RUNNER_TEMP/send.txt" || true
+          grep -F "No device matching" "$RUNNER_TEMP/send.txt"
+          snap run nearshare menu-script | sh -n
 
       # Runs the same tools/gui-smoke.py as the deb job, but inside the snap's
       # confinement and against the gnome content snap's GTK4 and libadwaita.
@@ -382,7 +422,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      NFPM_VERSION: '2.48.0'
+      NFPM_VERSION: '2.49.2'
     outputs:
       version: ${{ steps.v.outputs.version }}
     steps:

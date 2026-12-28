@@ -23,7 +23,7 @@ from nearshare.core.crypto import HandshakeError
 from nearshare.core.service import NearShareService, control_socket_path
 from nearshare.proto import offline_wire_formats_pb2 as ow
 from nearshare.proto import wire_format_pb2 as wf
-from tests.test_payload_routing import (FakeSender, connect_sender, finish,
+from tests.test_payload_routing import (connect_sender, finish,
                                         rand_payload_id, start_receiver)
 
 
@@ -69,6 +69,7 @@ def test_open_dest_stays_inside_download_dir() -> None:
 
     conn = InboundConnection.__new__(InboundConnection)
     conn.download_dir = downloads
+    conn._copy_numbers = {}
 
     for raw in ATTACKS + [str(outside)]:
         offer = FileOffer(payload_id=1, name=safe_filename(raw), size=0,
@@ -96,6 +97,7 @@ def test_symlink_in_download_dir_not_followed() -> None:
 
     conn = InboundConnection.__new__(InboundConnection)
     conn.download_dir = downloads
+    conn._copy_numbers = {}
     offer = FileOffer(payload_id=1, name="photo.jpg", size=0,
                       mime_type="image/jpeg")
     conn._open_dest(offer)
@@ -131,7 +133,7 @@ def test_recv_sharing_frame_size_is_bounded() -> None:
     payload_id = 1
     calls = {"n": 0}
 
-    async def fake_recv_encrypted():
+    async def fake_recv_encrypted(_timeout=None):
         calls["n"] += 1
         frame = ow.OfflineFrame()
         frame.version = ow.OfflineFrame.V1
@@ -437,13 +439,15 @@ async def test_concurrent_inbound_connections_are_capped(tmp: Path) -> None:
     downloads.mkdir(parents=True, exist_ok=True)
     svc = NearShareService(device_name="cap-test", download_dir=downloads)
     os.environ["XDG_RUNTIME_DIR"] = tempfile.mkdtemp(prefix="ns-cap-")
+    svc.accept_while_hidden = True
     await svc.start(visible=False)
     try:
         held = []
         # Fill every slot without speaking the protocol, the cheapest
-        # possible flood.
-        for _ in range(service_mod.MAX_CONCURRENT_INBOUND):
-            held.append(await asyncio.open_connection("127.0.0.1", svc.port))
+        # possible flood, from as many addresses as that takes.
+        for i in range(service_mod.MAX_CONCURRENT_INBOUND):
+            held.append(await asyncio.open_connection(
+                "127.0.0.1", svc.port, local_addr=(f"127.0.0.{10 + i}", 0)))
         await asyncio.sleep(0.3)
         assert svc._inbound_count == service_mod.MAX_CONCURRENT_INBOUND, \
             svc._inbound_count

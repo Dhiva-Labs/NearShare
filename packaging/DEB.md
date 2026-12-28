@@ -112,14 +112,16 @@ Expected layout:
 ```
 ./usr/bin/nearshare                                                (wrapper, 0755)
 ./usr/share/applications/dev.dhivalabs.nearshare.desktop
-./usr/share/applications/nearshare-send.desktop
 ./usr/share/applications/nearshare-toggle.desktop
 ./usr/share/doc/nearshare/changelog.Debian.gz
 ./usr/share/doc/nearshare/copyright
 ./usr/share/doc/nearshare/README.md.gz
 ./usr/share/doc/nearshare/SHORTCUT.md
 ./usr/share/icons/hicolor/scalable/apps/dev.dhivalabs.nearshare.svg
-./usr/share/nautilus-python/extensions/nearshare_menu.py          (system-wide right-click item, see below)
+./usr/share/Thunar/sendto/nearshare-send.desktop                   (right-click items, see below)
+./usr/share/kio/servicemenus/nearshare-send.desktop
+./usr/share/nautilus-python/extensions/nearshare_menu.py
+./usr/share/nemo/actions/nearshare-send.nemo_action
 ./usr/share/nearshare/nearshare/...                                (the app; cli.py, core/, ui/, proto/*_pb2.py freshly generated)
 ```
 
@@ -135,8 +137,9 @@ separate `nearshare install` run is needed by any user, for any user, on
 this machine.
 
 **The top-level context-menu item (nautilus-python extension).**
-`debian/extra/nearshare_menu.py` is installed by `debian/rules
-override_dh_auto_install` straight to
+`nearshare/filemanager.py` holds it, together with the Nemo, Dolphin and
+Thunar entries; `debian/rules override_dh_auto_install` runs that module to
+write them, this one to
 `/usr/share/nautilus-python/extensions/nearshare_menu.py`. That directory
 is confirmed to be nautilus-python's **system-wide, all-user** plugin
 directory two ways:
@@ -157,13 +160,10 @@ too: `$XDG_DATA_DIRS/nautilus-python/extensions`, of which
 `/usr/share/nautilus-python/extensions` is the default entry on a stock
 Ubuntu `$XDG_DATA_DIRS`.)
 
-`debian/extra/nearshare_menu.py` is a hand-kept copy of
-`nearshare/cli.py`'s `_NAUTILUS_EXTENSION_TEMPLATE`, with `{launcher}`
-hardcoded to `/usr/bin/nearshare` — the deb's wrapper path — instead of
-being filled in per-user from `_installed_bin_path()`. It is **not**
-generated from `cli.py` at build time (this package only touches
-`debian/**`); if the template in `cli.py` changes, update
-`debian/extra/nearshare_menu.py` to match by hand.
+None of the desktop entries in `/usr/share/applications` may have a
+`MimeType` line: it would make NearShare the default application for every
+listed type nothing else claims. `tests/test_file_manager.py` and CI check
+that.
 
 `python3-nautilus` is a `Recommends` (see `debian/control`), not a
 `Depends`, so a plain `apt install`/`apt install ./nearshare_*.deb` pulls

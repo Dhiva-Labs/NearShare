@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import random
+import secrets
 import string
 
 log = logging.getLogger("nearshare.hotspot")
@@ -33,14 +33,15 @@ class HotspotError(Exception):
 
 
 def _random_suffix(n: int) -> str:
-    return "".join(random.choices(string.ascii_uppercase + string.digits, k=n))
+    return "".join(secrets.choice(string.ascii_uppercase + string.digits)
+                   for _ in range(n))
 
 
 def _random_password(n: int = 12) -> str:
     # WPA2-PSK requires 8-63 chars; letters+digits avoid QR/URI escaping
     # headaches (no ';', ':', ',', '"', '\' to worry about).
     alphabet = string.ascii_letters + string.digits
-    return "".join(random.choices(alphabet, k=n))
+    return "".join(secrets.choice(alphabet) for _ in range(n))
 
 
 async def _run_nmcli(*args: str) -> str:

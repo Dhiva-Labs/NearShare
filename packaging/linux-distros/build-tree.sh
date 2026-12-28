@@ -41,7 +41,7 @@ for f in "$repo"/nearshare/proto/*_pb2.py; do
   install -m 0644 "$f" "$app/nearshare/proto/"
   n=$((n + 1))
 done
-[ "$n" -eq 7 ] || { echo "expected 7 protobuf modules, generated $n" >&2; exit 1; }
+[ "$n" -eq 8 ] || { echo "expected 8 protobuf modules, generated $n" >&2; exit 1; }
 
 # The pure-Python wheel (py3-none-any), so the packages stay free of native
 # code and architecture-independent.

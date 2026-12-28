@@ -1,17 +1,15 @@
 # GNOME keyboard shortcut for visibility toggle
 
-NearShare has no system tray icon (GNOME doesn't provide one), so the
-fastest way to flip "visible to nearby devices" on or off is a keyboard
+The fastest way to flip "visible to nearby devices" on or off is a keyboard
 shortcut bound to `nearshare toggle`. It works whether the app is
 already running (it just flips visibility and fires a notification) or
 not (it starts the app for you) — see the CLI section of the README.
 
-**Shortest path**: run `bin/nearshare install` — as its last step it
-prints the exact `gsettings` block from Option B below, already filled
-in with your installed launcher's path, ready to paste. `install` never
-runs these commands itself (they change your GNOME keybinding settings,
-which is outside what an install script should silently do), it only
-prints them.
+**Shortest path**: run `nearshare install` (from a source checkout,
+`bin/nearshare install`). As its last step it binds Ctrl+Alt+N, unless
+something else already uses that key; `--key` picks another one and
+`--no-shortcut` skips it. The snap cannot change GNOME's shortcuts: there,
+use Option A with the command `nearshare toggle`.
 
 Throughout, `<project>` means the absolute path to this repository, e.g.
 `/home/alice/near_share`. If you installed `bin/nearshare` onto your

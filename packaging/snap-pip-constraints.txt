@@ -1,0 +1,2 @@
+# See build-environment in snap/snapcraft.yaml.
+pip<26.3

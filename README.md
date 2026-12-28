@@ -26,8 +26,10 @@ WiFi network (or NearShare's own experimental hotspot, see [Direct
 mode](#direct-mode-experimental)) and a 4-digit PIN you confirm on both
 screens.
 
-153 weekly active devices across 53 countries on the Snap Store (November
-2026), per the publisher's Snap Store dashboard.
+174 weekly active devices on the Snap Store (December 2026), per the
+publisher's Snap Store dashboard.
+
+![The NearShare window: devices nearby around this computer, each with its own shape and colour](docs/screenshots/nearshare-devices.png)
 
 ## Try it
 
@@ -51,11 +53,12 @@ More options (Debian/Ubuntu PPA, from source) are under [Install](#install).
 - **Hardened file receive.** Peer-supplied filenames are reduced to a safe
   basename, files are created with `O_EXCL|O_NOFOLLOW` so a symlink planted in
   the download directory is not followed, declared sizes are checked against
-  free space, sharing frames are capped at 64 MiB, and inbound connections
-  are capped at 8 at a time
+  free space, and what a device can make this computer hold, open or ask
+  about before anyone has accepted is limited, per address and in total
   ([connection.py](nearshare/core/connection.py),
   [service.py](nearshare/core/service.py)). Covered by
-  [tests/test_security.py](tests/test_security.py).
+  [tests/test_security.py](tests/test_security.py) and
+  [tests/test_hostile_peer.py](tests/test_hostile_peer.py).
 - **UI-free protocol library.** `nearshare/core/` has no GTK or CLI imports;
   the GUI, the CLI and the tests all drive the same code.
 - **End-to-end tests without a phone.**
@@ -72,8 +75,9 @@ More options (Debian/Ubuntu PPA, from source) are under [Install](#install).
 
 NearShare is usable but has not had an independent security or cryptography
 review, and the protocol is reverse-engineered, so a change on Google's side
-can break interoperability. There are no GitHub releases; it is distributed
-through the Snap Store and the Dhiva Labs PPA. See [Limitations](#limitations)
+can break interoperability. It is distributed through the Snap Store, the
+Dhiva Labs PPA and [GitHub releases](https://github.com/Dhiva-Labs/NearShare/releases)
+(`.deb`, `.rpm`, Arch, Flatpak and snap files with checksums). See [Limitations](#limitations)
 and [Security notes](#security-notes).
 
 ## Contents
@@ -84,6 +88,7 @@ and [Security notes](#security-notes).
 - [Working principle](#working-principle)
 - [Install](#install)
 - [Usage](#usage)
+- [Trusted devices](#trusted-devices)
 - [Direct mode (experimental)](#direct-mode-experimental)
 - [Limitations](#limitations)
 - [Security notes](#security-notes)
@@ -303,12 +308,13 @@ sudo snap connect nearshare:network-manager  # optional: Direct mode
 ```
 
 The app lists these two commands, each with a copy button, until the
-interfaces are connected.
+interfaces are connected. A third one adds "Send with NearShare" to the
+right-click menu, see [Right-click sharing](#right-click-sharing).
 
 **Debian package** from the Dhiva Labs PPA, built for Ubuntu 24.04, 26.04
 and 26.10. It is `Architecture: all`, so one package serves both `amd64`
-and `arm64`, and it also installs the Files (Nautilus) right-click "Send
-with NearShare" item:
+and `arm64`, and it also adds "Send with NearShare" to the right-click
+menu of Files, Nemo, Dolphin and Thunar:
 
 ```bash
 sudo add-apt-repository ppa:dhiva-labs/apps
@@ -354,7 +360,8 @@ builds from source against Arch's own protobuf. The `.rpm` is unsigned.
 The Flatpak (`dev.dhivalabs.nearshare`) covers the GTK app: discovery,
 sending through the file chooser, receiving into `~/Downloads`, and the BLE
 trigger through BlueZ. It has no Direct mode (the sandbox cannot run the
-host's `nmcli`) and no Nautilus menu item; see
+host's `nmcli`), and the right-click item takes
+[one command](#right-click-sharing); see
 [packaging/flatpak/README.md](packaging/flatpak/README.md). There is no
 AppImage: it would have to carry Python, PyGObject, GTK4, libadwaita and
 the whole GLib stack, which the Flatpak's GNOME runtime already provides.
@@ -367,10 +374,11 @@ sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1
 
 # Project virtualenv for everything else.
 python3 -m venv .venv
-.venv/bin/pip install zeroconf protobuf cryptography
+.venv/bin/pip install -r requirements.txt -r requirements-build.txt
+bash tools/genproto.sh .venv/bin/python
 
 # Wire NearShare into the desktop: PATH symlink, .desktop launchers,
-# and the Nautilus right-click "Send with NearShare" script.
+# and the right-click "Send with NearShare" item.
 bin/nearshare install
 ```
 
@@ -380,13 +388,15 @@ after moving the checkout) and prints each step as it goes:
 - Symlinks `bin/nearshare` to `~/.local/bin/nearshare` (and warns if
   `~/.local/bin` isn't on your `PATH` — it is by default on Ubuntu for
   login shells).
-- Installs `nearshare.desktop` and `nearshare-toggle.desktop` into
-  `~/.local/share/applications/`, with `Exec=` rewritten to the
+- Installs `dev.dhivalabs.nearshare.desktop` and `nearshare-toggle.desktop`
+  into `~/.local/share/applications/`, with `Exec=` rewritten to the
   absolute installed launcher path, then best-effort refreshes the
   desktop database.
-- Installs a Nautilus script at `~/.local/share/nautilus/scripts/Send
-  with NearShare` — see [Right-click sharing](#right-click-sharing-nautilus).
-  Restart Nautilus (`nautilus -q`) for it to show up.
+- Adds "Send with NearShare" to the right-click menu of the file managers
+  it finds — see [Right-click sharing](#right-click-sharing). Restart Files
+  (`nautilus -q`) for it to show up.
+- Takes NearShare out of your list of default applications, should an
+  earlier version have ended up there.
 - Binds
   Ctrl+Alt+N to the visibility toggle — see
   [docs/SHORTCUT.md](docs/SHORTCUT.md) for the full explanation and a
@@ -398,7 +408,7 @@ Run `bin/nearshare uninstall` to remove everything `install` set up
 `bin/nearshare` is a small shell wrapper that resolves this project's
 own path and execs `.venv/bin/python -m nearshare.cli` — it works
 whether you call it via the full path or the `~/.local/bin` symlink
-above, and it's what `nearshare.desktop`'s `Exec=nearshare gui` and
+above, and it's what the desktop entry's `Exec=nearshare gui` and
 the keyboard shortcut in [docs/SHORTCUT.md](docs/SHORTCUT.md) both rely
 on being on `PATH`.
 
@@ -414,24 +424,89 @@ exec that for you inside the project's venv.
 nearshare gui
 ```
 
-Opens the main window: a visibility switch, the nearby devices, and the
-transfers in progress.
+Opens the main window: a visibility switch, this computer with the devices
+nearby around it, and the transfers. Each device has a shape and colour made
+from its name, so you recognise it; the PIN is what proves who it is.
 
-- **Send**: click a device and choose files, or drop files on it. Dropping
-  files anywhere else in the window (or the Send Files button, Ctrl+O)
-  holds them until you pick a device. The row shows the PIN while the
-  other person decides, then progress, speed and time left. Its button
-  cancels the transfer.
-- **Receive**: an incoming transfer raises a dialog with the PIN and a
-  notification with Accept and Decline buttons, so it can be answered
-  without finding the window. A second notification offers Show in Files
-  when the files have arrived.
-- **Preferences** (Ctrl+,): the name other devices see, where received
-  files are saved, and Start at login.
+- **Send**: click a device and choose files, or drop files on it. Dropped
+  anywhere else, pasted (Ctrl+V), chosen with Ctrl+O or opened with
+  `nearshare gui FILE...`, they wait in front of you until you pick a
+  device. The PIN appears while the other person decides, then a ring around
+  the device shows the progress. A transfer can be cancelled, and tried
+  again if it failed.
+- **Receive**: a request shows who wants to send what, and the PIN, at the
+  bottom of the window, whatever page is open. If the window is closed or
+  behind another one it does not jump up: a notification has the same text
+  with Accept and Decline. After Accept the same place shows the progress and
+  then Open and Show in Files. Several requests come one after the other.
+- **QR code**, to send to a phone that does not show up: choose the files,
+  then **Show QR Code**, scan it with the phone's camera and open the link.
+  The phone need not be visible or have Bluetooth on, but it has to be on the
+  same Wi-Fi. A phone that wants to send finds this computer in its share
+  sheet while it is visible.
+- **Nobody there?** Look Again (F5) starts the search over.
+- **Trust another computer**: see [Trusted devices](#trusted-devices).
+- **Settings** (the gear, or Ctrl+,) are pages of the window: the name other
+  devices see, for how long to stay visible, where received files are saved,
+  trusted devices, and running in the background. Changes apply at once.
 
-Closing the window keeps NearShare running so it can still receive; quit
-from the menu or with Ctrl+Q. `nearshare gui --background` starts it
-without showing the window, which is what Start at login uses.
+### In the background
+
+Closing the window quits NearShare unless **Settings → Keep running in the
+background** is on; NearShare asks once, after the first transfer. **Start
+when I log in** is right below it. While it runs in the background:
+
+- Ubuntu, KDE, Xfce, MATE and Cinnamon show an icon in the top bar or tray:
+  visible, hidden, sharing, or somebody waiting for an answer. Its menu
+  switches visibility, sends files, and quits. In Ubuntu a click opens the menu
+  and a double click the window.
+- Plain GNOME, for example in Fedora, has no place for icons. The Flatpak is
+  listed there under Background Apps in the quick settings; the other
+  packages are not, because GNOME lists only sandboxed apps. Open NearShare
+  again to see or quit it, or use the AppIndicator extension.
+
+Notifications: GNOME keeps a request on screen until it is answered or
+withdrawn, except with Do Not Disturb, when it waits in the list. KDE does
+the same with its own setting. Desktops whose notifications have no buttons
+show the text; click it to open the window.
+
+### Which networks
+
+NearShare announces this computer and looks for others on real networks
+only: Wi-Fi, cable, a hotspot, a bridge with a network card in it. The
+networks of containers and virtual machines on this computer (`docker0`,
+`lxdbr0`, `virbr0`, ...) and VPN tunnels are left out, or every container
+with NearShare in it would look like a nearby device. To share with a
+virtual machine on purpose, give it a bridged network card, or start
+NearShare with `NEARSHARE_NETWORK=all`. `NEARSHARE_NETWORK=loopback` keeps
+it to this computer; the tests use that.
+
+A device that disappears without a word leaves the list within a minute
+while the window is open.
+
+### Trusted devices
+
+Files between two of your own computers need no question each time. On one of
+them, right-click the other in the window and choose **Trust This Device**.
+Both show a PIN; if it is the same, agree on both. From then on:
+
+- what one sends, the other saves to its download folder without asking, and
+  shows a notification. Nothing is opened by itself, and size, name and disk
+  space are checked as always;
+- the computers prove who they are with a key, not with their name. If a
+  device with the name of a trusted one cannot do that, you get a warning
+  before anything is received or sent.
+
+Trust is off until you do this, works per device, and can be taken back in
+**Trusted Devices** in the menu. Both computers need NearShare 1.2.
+
+**Why not phones?** Quick Share gives a phone no lasting proof of who it is
+that NearShare could check. It has one for devices of the same Google account
+and for contacts, but the certificates needed to check it come from Google's
+servers and change every three days; to everybody else the phone sends random
+bytes. What is left is its name, and anybody can choose the same name. So
+NearShare asks every time. The quickest safe way is the **Accept** button in
+the notification, which shows the PIN next to it.
 
 ### CLI
 
@@ -444,6 +519,7 @@ nearshare status          # visibility, device name, peer count, BLE state
 nearshare on               # become visible
 nearshare off               # hide from nearby devices
 nearshare toggle            # flip visibility (fires a desktop notification)
+nearshare gui report.pdf    # open the window with a file ready to send
 nearshare peers             # list currently-discoverable nearby devices
 nearshare send photo.jpg report.pdf --to "Pixel 8"
 nearshare send photo.jpg    # only one nearby peer? --to is optional
@@ -461,11 +537,10 @@ something useful. Every other subcommand (`off`, `status`, `peers`)
 just prints `NearShare app is not running` and exits non-zero if
 there's no app to talk to.
 
-`send` works even with no app running at all: it starts a temporary,
-UI-less instance of the same core library just long enough to browse
-for peers (up to 20 s) and send the files directly, printing the PIN as
-soon as the handshake produces one so you can confirm it against the
-receiving screen.
+`send` prints the PIN as soon as there is one, so you can compare it with
+the receiving screen, and returns when the transfer has finished. It works
+even with no app running: it then looks for devices itself, for up to
+20 s.
 
 **Reality check**: to *send* to something (an Android phone, a Windows
 PC, another Linux box), it only shows up in `nearshare peers` / the
@@ -475,25 +550,38 @@ broadcast a BLE wake-up trigger *to* other devices, it only advertises
 one for others to notice *this* machine. See
 [Limitations](#limitations).
 
-### Right-click sharing (Nautilus)
+### Right-click sharing
 
-After `bin/nearshare install` (and a Nautilus restart —
-`nautilus -q`), right-click one or more files in the Files app and
-choose **Scripts → Send with NearShare**. This opens a small standalone
-picker dialog (`nearshare/ui/picker.py`, launched via
-`nearshare send-picker FILE...`) listing nearby devices; click one to
-send. It works whether or not the main NearShare window is already
-open — if it is, the picker reuses its live peer list over the control
-socket; if not, it briefly browses on its own — and it always shows a
-progress bar and the PIN to confirm on the receiving screen, the same
-as any other send.
+Right-click one or more files and choose **Send with NearShare**. A small
+window shows the devices nearby; click one to send. It works whether or not
+NearShare is already open.
+
+| Installed as | What to do |
+|---|---|
+| `.deb`, `.rpm`, Arch | Nothing: Files, Nemo, Dolphin and Thunar (under *Send To*) have it after a restart. Files needs `python3-nautilus` (`nautilus-python` on Fedora and Arch), which `apt` installs along. |
+| Snap | Run `nearshare menu-script \| sh` once |
+| Flatpak | Run `flatpak run dev.dhivalabs.nearshare menu-script \| sh` once |
+| Source checkout | `bin/nearshare install` |
+
+The snap and the Flatpak are not allowed to add to a file manager's menu
+from inside their sandbox. `menu-script` prints a shell script that does it
+from outside, for your user only and without `sudo`; leave out `| sh` to
+read it first, and use `menu-script --remove | sh` to undo it. Without
+`python3-nautilus`, Files shows the item under **Scripts**.
+
+In every version **Open With → NearShare** works too. NearShare never opens
+files on a double click by itself. Versions before 1.2 could end up as the
+default application for file types no other program claimed; updating undoes
+that. `nearshare fix-defaults` (in the snap and Flatpak, the script above)
+also removes the leftover entries, and only NearShare's, from your list of
+default applications.
 
 ### Keyboard shortcut
 
 See [docs/SHORTCUT.md](docs/SHORTCUT.md) for exact GNOME Settings steps
 and a copy-paste `gsettings` one-liner to bind a key (suggested:
-Ctrl+Alt+N) to `nearshare toggle` — or just run `bin/nearshare
-install`, which prints the same commands (see [Install](#install)).
+Ctrl+Alt+N) to `nearshare toggle` — or just run `nearshare
+install`, which sets it up (not in the snap; see [Install](#install)).
 
 ## Direct mode (experimental)
 
@@ -529,8 +617,8 @@ covered further here.
   visibility; there's no "Contacts only" or "Your devices" mode, and
   the phone will show this machine under its "Everyone" list.
 - **No Google account trust** — see [Security notes](#security-notes);
-  every transfer needs a manual PIN confirmation, even between two of
-  your own machines.
+  every transfer from a phone needs a manual PIN confirmation. Between two
+  computers with NearShare, [Trusted devices](#trusted-devices) do without.
 
 ## Security notes
 
@@ -541,15 +629,32 @@ covered further here.
 - **PIN verification is the trust anchor**: the commitment scheme in
   UKEY2 (§4 above) guarantees that if both screens show the same
   4-digit PIN, the key exchange wasn't tampered with. NearShare has no
-  other identity check — always compare the PIN before accepting a
-  transfer from a device you don't recognize.
+  other identity check for phones — always compare the PIN before accepting a
+  transfer from a device you don't recognize. Names, shapes and colours are
+  no proof: anyone can choose a name.
+- **QR codes** ([qr.py](nearshare/core/qr.py)): every code has a key of its
+  own, for one device and two minutes, and is renewed while it is shown. The phone can check that it talks to
+  the computer whose code it scanned. The other way round there is no such
+  check: the phone announces on the network that it scanned the code, and
+  somebody on the same network could repeat that. If a second address does,
+  nothing is sent. Compare the PIN if in doubt.
+- **Hidden means unreachable**: with visibility off, connections are refused,
+  not only unannounced.
 - **What `PairedKeyResult.UNABLE` means**: Quick Share normally lets
   devices signed into the same Google account skip PIN confirmation
   ("paired key" trust). NearShare doesn't implement Google account
   certificates at all, so it always reports `UNABLE` to pair that way,
-  which forces PIN confirmation on *every single transfer* — there is
-  no way to mark a device as permanently trusted. This is a deliberate
-  simplification, not a missing feature to be worked around.
+  which forces PIN confirmation on every transfer with a phone.
+- **How trusted computers prove themselves**
+  ([trust.py](nearshare/core/trust.py)): each has an Ed25519 key, exchanged
+  once inside a session whose PIN both people compared. In every later
+  session each side signs the UKEY2 auth string, which only the two ends of
+  that session share, together with its role. A recorded or passed-on
+  signature does not fit any other session. It travels in a field that other
+  Quick Share programs ignore; leaving it out only leads back to the
+  question. The key and the list are in
+  `~/.config/nearshare/trusted-devices.json`, readable by you alone. Like
+  the rest, this has had no independent review.
 
 ## Development and tests
 
@@ -566,6 +671,9 @@ or one at a time, for example `.venv/bin/python -m tests.test_loopback`.
 `tools/gui-smoke.py` starts the real GTK application for a few seconds and
 checks its window and receive service; CI runs it under Xvfb against the
 installed `.deb`, snap, `.rpm`, Arch package and Flatpak.
+`tests/test_window.py` drives the real window (receive, send, cancel, a
+second start) and `tools/screenshot.py` renders all of its states; both say
+at the top how to run them on a virtual display.
 
 Releases are cut from a `v*` tag and published by CI; see
 [packaging/RELEASING.md](packaging/RELEASING.md).

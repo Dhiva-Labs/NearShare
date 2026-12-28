@@ -57,7 +57,8 @@ async def main() -> int:
 
     service = NearShareService(device_name="loopback-receiver",
                                 download_dir=downloads, events=recv_events)
-    await service.start(visible=False)  # direct connect; mDNS tested below
+    service.accept_while_hidden = True  # direct connect; mDNS tested below
+    await service.start(visible=False)
     assert service.port
 
     sender_done = asyncio.Event()

@@ -12,7 +12,11 @@ listening, and the application quit cleanly after RUN_SECONDS.
 
 from __future__ import annotations
 
+import os
 import sys
+
+# A test must not show up on the phones around.
+os.environ["NEARSHARE_NETWORK"] = "loopback"
 
 # Importing the entry module applies its PyGObject sys.path fix-up, exactly as
 # `python -m nearshare` does.

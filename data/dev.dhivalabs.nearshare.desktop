@@ -3,7 +3,11 @@ Type=Application
 Name=NearShare
 GenericName=Nearby file sharing
 Comment=Share files with nearby Android, Windows, Mac and Linux devices
-Exec=nearshare gui
+# %F: files can be opened with NearShare from "Open With", or dropped on
+# its icon, and are then ready to send. There is no MimeType line, and there
+# must not be: an application that lists types becomes the default for those
+# nothing else claims, and a double click would start sharing.
+Exec=nearshare gui %F
 Icon=dev.dhivalabs.nearshare
 StartupWMClass=dev.dhivalabs.nearshare
 Terminal=false

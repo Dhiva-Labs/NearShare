@@ -1,0 +1,3 @@
+# For tools/genproto.sh. Generates code for the protobuf in requirements.txt,
+# so update the two together (and packaging/linux-distros/distro.conf).
+grpcio-tools==1.86.1

@@ -2,7 +2,7 @@
 # postinst for nearshare.
 #
 # Best-effort re-index of the desktop-entry and icon-theme caches so the
-# three .desktop files under /usr/share/applications and the app icon
+# .desktop files under /usr/share/applications and the app icon
 # under /usr/share/icons/hicolor show up (and the new system-wide
 # Nautilus right-click item works) without the admin having to do
 # anything else. Both tools are optional at runtime -- desktop-file-utils
@@ -37,11 +37,9 @@ case "$1" in
             py3compile /usr/share/nearshare >/dev/null 2>&1 || true
         fi
 
-        echo "nearshare: installed the system-wide Nautilus right-click"
-        echo "  \"Send with NearShare\" item. Each logged-in user needs to"
-        echo "  either log out and back in, or run once:"
-        echo "      nautilus -q"
-        echo "  for Files to pick it up (no other per-user step needed)."
+        echo "nearshare: \"Send with NearShare\" is in the right-click menu"
+        echo "  of Files, Nemo, Dolphin and Thunar. A file manager that is"
+        echo "  already running shows it after a restart (Files: nautilus -q)."
         ;;
 
     abort-upgrade|abort-remove|abort-deconfigure)

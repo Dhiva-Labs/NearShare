@@ -26,6 +26,10 @@ from nearshare.core.connection import build_endpoint_info, parse_endpoint_info
 
 PEER_IP = "192.168.7.20"
 
+# Everything here is made up, networks included: no need to stay on
+# loopback, and that would hide what is under test.
+os.environ.pop("NEARSHARE_NETWORK", None)
+
 
 # ------------------------------------------------------------------ fakes
 
@@ -52,7 +56,7 @@ class FakeAsyncZeroconf:
     instances: list["FakeAsyncZeroconf"] = []
     fail_unregister = False
 
-    def __init__(self, ip_version=None) -> None:
+    def __init__(self, interfaces=None, ip_version=None) -> None:
         self.zeroconf = object()
         self.registered: list = []
         self.closed = False
@@ -227,6 +231,40 @@ def test_advertiser_registers_service_record() -> None:
     print("advertiser: service name, port, TXT payload, idempotent start/stop")
 
 
+def test_advertiser_hidden_and_shown_at_once() -> None:
+    async def go():
+        with patched():
+            busy: list[str] = []
+
+            async def slow_unregister(self, info) -> None:
+                busy.append("leaving")
+                await asyncio.sleep(0.05)
+                busy.remove("leaving")
+                self.registered.remove(info)
+
+            async def register(self, info) -> None:
+                assert not busy, "the old announcement still answers"
+                self.registered.append(info)
+
+            old = (FakeAsyncZeroconf.async_unregister_service,
+                   FakeAsyncZeroconf.async_register_service)
+            FakeAsyncZeroconf.async_unregister_service = slow_unregister
+            FakeAsyncZeroconf.async_register_service = register
+            try:
+                adv = mdns.Advertiser("Box", "ZZZZ", 1)
+                await adv.start()
+                await asyncio.gather(adv.stop(), adv.start())
+                assert adv.active
+                assert len(FakeAsyncZeroconf.instances[-1].registered) == 1
+                await asyncio.gather(adv.stop(), adv.start(), adv.stop())
+                assert not adv.active
+            finally:
+                (FakeAsyncZeroconf.async_unregister_service,
+                 FakeAsyncZeroconf.async_register_service) = old
+    run(go())
+    print("advertiser: hidden and shown again at once, one after the other")
+
+
 def test_advertiser_stop_state_reset_on_unregister_error() -> None:
     async def go():
         with patched():
@@ -318,16 +356,21 @@ def test_local_ipv4s_falls_back_on_bad_output() -> None:
 
 
 def test_local_addresses_fallback_to_loopback() -> None:
-    real_socket = mdns.socket.socket
+    real_socket, real_lan = mdns.socket.socket, mdns._lan_ipv4s
 
     def boom(*a, **k):
         raise OSError("offline")
     mdns.socket.socket = boom
+    mdns._lan_ipv4s = lambda: []
     try:
         assert mdns._local_addresses() == [b"\x7f\x00\x00\x01"]
+        # A network without a default route, like Direct mode's hotspot.
+        mdns._lan_ipv4s = lambda: ["10.42.0.1"]
+        assert mdns._local_addresses() == [b"\x0a\x2a\x00\x01"]
     finally:
-        mdns.socket.socket = real_socket
-    print("_local_addresses: offline machine advertises 127.0.0.1")
+        mdns.socket.socket, mdns._lan_ipv4s = real_socket, real_lan
+    print("_local_addresses: offline machine advertises 127.0.0.1, "
+          "a hotspot its own address")
 
 
 # -------------------------------------------------------------- browser
@@ -350,6 +393,24 @@ def test_browser_resolves_a_peer() -> None:
             assert changes[0] is not b.peers  # callback gets a copy
     run(go())
     print("browser: resolved record becomes a Peer and fires on_change once")
+
+
+def test_browser_keeps_the_address() -> None:
+    async def go():
+        with patched():
+            isolate_names_cache()
+            b, _ = fresh_browser()
+            name = full_name("TWOA")
+            for order in (["192.168.7.20", "10.8.0.3"],
+                          ["10.8.0.3", "192.168.7.20"]):
+                FakeInfo.records[name] = {"addresses": order}
+                await b._resolve(name)
+                assert b.peers[name].host == "192.168.7.20"
+            FakeInfo.records[name] = {"addresses": ["10.8.0.3"]}
+            await b._resolve(name)
+            assert b.peers[name].host == "10.8.0.3"  # really moved
+    run(go())
+    print("browser: a device with two addresses does not seem to move")
 
 
 def test_browser_skips_unresolvable_and_addressless() -> None:
@@ -406,7 +467,7 @@ def test_browser_malformed_instance_names() -> None:
             for instance, want in cases.items():
                 name = f"{instance}.{mdns.SERVICE_TYPE}"
                 FakeInfo.records[name] = {}
-                b.peers.clear()
+                b._found.clear()
                 await b._resolve(name)
                 assert list(b.peers) == [name], instance
                 assert b.peers[name].endpoint_id == want, (instance, want)
@@ -435,14 +496,14 @@ def test_browser_malformed_txt_records() -> None:
             ]
             for props in bad_props:
                 FakeInfo.records[name] = {"properties": props}
-                b.peers.clear()
+                b._found.clear()
                 await b._resolve(name)
                 p = b.peers[name]  # must still produce a peer, never raise
                 assert p.device_name.endswith("(ABCD)"), (props, p.device_name)
             # a truncated name body keeps the part that arrived
             FakeInfo.records[name] = {"properties": {
                 b"n": mdns._b64(good[:-2]).encode()}}
-            b.peers.clear()
+            b._found.clear()
             await b._resolve(name)
             assert b.peers[name].device_name == "Nam"
     run(go())
@@ -587,14 +648,62 @@ def test_resolve_after_stop_does_not_raise() -> None:
 
 # ----------------------------------------------------------------- main
 
-def _xfail(fn, reason: str) -> bool:
-    """Run fn, which must fail; returns True when it failed as expected."""
+def test_local_addresses_ignore_a_vpn() -> None:
+    real_socket, real_lan = mdns.socket.socket, mdns._lan_ipv4s
+
+    class FakeSock:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def connect(self, addr): pass
+        def getsockname(self): return ("10.8.0.2", 5555)
+
+    mdns.socket.socket = lambda *a, **k: FakeSock()
     try:
-        fn()
-    except Exception as exc:
-        print(f"XFAIL {fn.__name__}: {reason} ({type(exc).__name__}: {exc})")
-        return True
-    raise AssertionError(f"{fn.__name__} unexpectedly passed; remove its XFAIL")
+        mdns._lan_ipv4s = lambda: ["192.168.1.9"]
+        assert mdns._local_addresses() == [bytes([192, 168, 1, 9])]
+        mdns._lan_ipv4s = lambda: ["192.168.1.9", "10.8.0.2"]
+        assert mdns._local_addresses() == [bytes([10, 8, 0, 2])]
+        mdns._lan_ipv4s = lambda: []
+        assert mdns._local_addresses() == [bytes([10, 8, 0, 2])]
+    finally:
+        mdns.socket.socket, mdns._lan_ipv4s = real_socket, real_lan
+    print("_local_addresses: a tunnel's address is not advertised")
+
+
+def test_browser_caps_the_number_of_peers() -> None:
+    async def go():
+        with patched():
+            isolate_names_cache()
+            b, _ = fresh_browser()
+            for i in range(mdns.MAX_PEERS + 40):
+                name = full_name(f"{i:04d}")
+                FakeInfo.records[name] = {}
+                await b._resolve(name)
+            assert len(b.peers) == mdns.MAX_PEERS, len(b.peers)
+            known = next(iter(b.peers))      # known devices still update
+            FakeInfo.records[known] = {"port": 4321}
+            await b._resolve(known)
+            assert b.peers[known].port == 4321
+    run(go())
+    print(f"browser: made-up announcements stop at {mdns.MAX_PEERS} devices")
+
+
+def test_browser_restart_asks_again() -> None:
+    async def go():
+        with patched():
+            isolate_names_cache()
+            b, changes = fresh_browser()
+            await b.start()
+            name = full_name("AGIN")
+            FakeInfo.records[name] = {}
+            await b._resolve(name)
+            await b.restart()
+            assert b.active and b.peers == {} and changes[-1] == {}
+            assert len(FakeAsyncZeroconf.instances) == 2
+            assert FakeAsyncZeroconf.instances[0].closed
+            await b.stop()
+    run(go())
+    print("browser: restart forgets old devices and browses again")
 
 
 def main() -> int:
@@ -604,11 +713,13 @@ def main() -> int:
     test_instance_name_rejects_non_ascii_id()
     test_endpoint_info_in_txt_roundtrips()
     test_advertiser_registers_service_record()
+    test_advertiser_hidden_and_shown_at_once()
     test_advertiser_stop_state_reset_on_unregister_error()
     test_local_ipv4s_parses_ip_json()
     test_local_ipv4s_falls_back_on_bad_output()
     test_local_addresses_fallback_to_loopback()
     test_browser_resolves_a_peer()
+    test_browser_keeps_the_address()
     test_browser_skips_unresolvable_and_addressless()
     test_browser_self_filtering()
     test_browser_malformed_instance_names()
@@ -619,16 +730,12 @@ def main() -> int:
     test_browser_remove_and_reresolve()
     test_browser_start_stop_lifecycle()
     test_browser_listener_dispatches_to_loop()
-    xfails = [
-        (test_advertiser_stop_closes_zeroconf_even_if_unregister_fails,
-         "Advertiser.stop skips async_close() when unregister raises"),
-        (test_advertiser_long_multibyte_name_roundtrips,
-         "build_endpoint_info cuts the name mid-character at 255 bytes"),
-        (test_resolve_after_stop_does_not_raise,
-         "Browser._resolve dereferences _aiozc after stop()"),
-    ]
-    for fn, reason in xfails:
-        _xfail(fn, reason)
+    test_advertiser_stop_closes_zeroconf_even_if_unregister_fails()
+    test_advertiser_long_multibyte_name_roundtrips()
+    test_resolve_after_stop_does_not_raise()
+    test_local_addresses_ignore_a_vpn()
+    test_browser_caps_the_number_of_peers()
+    test_browser_restart_asks_again()
     print("\nMDNS TESTS PASSED")
     return 0
 
