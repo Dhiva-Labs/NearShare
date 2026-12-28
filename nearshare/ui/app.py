@@ -273,7 +273,12 @@ class _TransferRow:
         self.retry_button.set_visible(self._on_retry is not None)
 
     def remove(self) -> None:
+        """Take the row away for good. The handlers of its buttons refer to
+        this object and it to the buttons, a circle that Python cannot see
+        through GTK; letting go of everything here is what frees them."""
         self._group.remove(self.row)
+        self.__dict__.clear()
+        self.finished = True
 
 
 def _launch(path: Path) -> None:

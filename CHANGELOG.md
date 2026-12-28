@@ -50,6 +50,8 @@ shared one version number since then; the Debian package keeps its own `~noble1`
 - The keyboard shortcut did nothing with the `.deb`, `.rpm` and Arch packages.
 - Messages with a device name containing `&` or `<` were not shown.
 - Two devices with the same name could end each other's transfers in the window.
+- Memory grew with every device that came and went and every transfer. In the same test (60 transfers,
+  90 times opened and closed) 1.1.0 grew from 98 to 122 MB and kept growing; 1.2 levels off at 108 MB.
 - Quitting during a transfer took several seconds; other devices kept listing this computer.
 
 ### Security

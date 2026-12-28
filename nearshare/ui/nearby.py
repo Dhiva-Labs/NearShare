@@ -108,7 +108,8 @@ def add_file_drag(widget: Gtk.Widget, get_paths: Callable[[], list[Path]]) -> No
 
     source.connect("prepare", prepare)
     source.connect("drag-begin", lambda s, _drag: s.set_icon(
-        Gtk.WidgetPaintable.new(widget), 0, 0))
+        # Asked for, not kept: this handler belongs to the widget.
+        Gtk.WidgetPaintable.new(s.get_widget()), 0, 0))
     widget.add_controller(source)
 
 
@@ -274,6 +275,7 @@ class DeviceButton(Gtk.Button):
                  on_files: Callable[[list[Path]], None] | None,
                  on_trust: Callable[[], None] | None = None) -> None:
         super().__init__(css_classes=["flat", "device"])
+        self.key = ""  # whose button this is just now, see DeviceList
         self._box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         self.set_child(self._box)
         self.badge = Badge(peer.device_name, peer.device_type)
@@ -752,6 +754,9 @@ class DeviceList:
         self.field = field
         self.peers: dict[str, Peer] = {}
         self.buttons: dict[str, DeviceButton] = {}
+        # Buttons of devices that left, for the next ones to arrive. Phones
+        # come and go all day; making new widgets each time adds up.
+        self._spare: list[DeviceButton] = []
         self._on_click, self._on_files = on_click, on_files
         self._on_trust = on_trust
         self._files: list[Path] = []
@@ -760,20 +765,27 @@ class DeviceList:
         self.peers = peers
         names = [p.device_name for p in peers.values()]
         for key in [k for k in self.buttons if k not in peers]:
-            self.field.remove_device(self.buttons.pop(key))
+            button = self.buttons.pop(key)
+            self.field.remove_device(button)
+            button.set_status(None)
+            self._spare.append(button)
         for key, peer in peers.items():
             button = self.buttons.get(key)
             if button is None:
-                button = DeviceButton(
-                    peer, lambda key=key: self._on_click(key),
-                    (lambda files, key=key: self._on_files(key, files))
-                    if self._on_files else None,
-                    (lambda key=key: self._on_trust(key))
-                    if self._on_trust else None)
+                button = self._spare.pop() if self._spare else self._button(peer)
+                button.key = key
                 button.set_files(self._files)
                 self.buttons[key] = button
                 self.field.add_device(button)
             button.set_peer(peer, names.count(peer.device_name) > 1)
+
+    def _button(self, peer: Peer) -> DeviceButton:
+        on_files, on_trust = self._on_files, self._on_trust
+        button = DeviceButton(
+            peer, lambda: self._on_click(button.key),
+            (lambda files: on_files(button.key, files)) if on_files else None,
+            (lambda: on_trust(button.key)) if on_trust else None)
+        return button
 
     def set_files(self, files: list[Path]) -> None:
         self._files = files

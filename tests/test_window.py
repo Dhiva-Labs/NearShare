@@ -11,6 +11,7 @@ has none of these. The .deb job runs it under Xvfb:
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import subprocess
 import sys
@@ -35,7 +36,7 @@ SKIP = _unavailable()
 if SKIP is None:
     from gi.repository import Gio, GLib, Gtk
 
-    from nearshare.core.connection import Events, TransferRequest
+    from nearshare.core.connection import Events, FileOffer, TransferRequest
     from nearshare.core.mdns import Peer
     from nearshare.core.service import NearShareService
     from nearshare.proto import wire_format_pb2 as wf
@@ -376,6 +377,41 @@ def test_many_devices_and_sizes(app) -> None:
     print("devices: any number, any width")
 
 
+def test_nothing_piles_up(app) -> None:
+    """NearShare runs for weeks: devices that come and go, and transfers
+    removed from the list, must not leave their widgets behind."""
+    window = app.window
+
+    def alive() -> dict[str, int]:
+        pump(0.1)
+        gc.collect()
+        names = [type(o).__name__ for o in gc.get_objects()]
+        return {n: names.count(n) for n in ("DeviceButton", "_TransferRow",
+                                            "PreferencesRow", "AlertDialog")}
+
+    def round_(number: int) -> None:
+        window.update_peers({str(number * 10 + i): Peer(
+            str(i), "", f"Device {i}", 1, "10.0.0.1", 1) for i in range(4)})
+        session = f"round-{number}"
+        request = TransferRequest("Pixel", "1234", [FileOffer(1, "a", 1, "")])
+        window.show_transfer_request(session, request, lambda _yes: None)
+        window.answer_request(next(iter(window._answer_tokens)), True)
+        window.on_transfer_complete(session, "Pixel", [TMP / "one.txt"])
+        window._clear_finished()
+        window.update_peers({})
+
+    for i in range(3):
+        round_(i)
+    pump(1.0)
+    before = alive()
+    for i in range(3, 15):
+        round_(i)
+    pump(1.0)
+    after = alive()
+    assert all(after[n] <= before[n] + 2 for n in after), (before, after)
+    print("weeks of use: nothing piles up")
+
+
 def test_second_start(app) -> None:
     """Opening a file while NearShare runs hands it to the running one."""
     window = app.window
@@ -475,6 +511,7 @@ def main() -> int:
     test_send(app, outside)
     test_trusted_device(app, outside)
     test_many_devices_and_sizes(app)
+    test_nothing_piles_up(app)
     test_send_window()
     test_second_start(app)
     assert isinstance(app.window, Gtk.Window)
