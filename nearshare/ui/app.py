@@ -55,9 +55,9 @@ from .nearby import (Badge, DeviceList, NearbyField, Tray,  # noqa: E402
                      label_widget, settle)
 from .notify import CRITICAL, NORMAL, Notifier, session_bus  # noqa: E402
 from .portal import request_background  # noqa: E402
-from .qrdialog import QrDialog  # noqa: E402
-from .settings import (DirectPage, SettingsPage, SetupPage,  # noqa: E402
-                       TrustedPage, esc, wrapping)
+from .qrpanel import CodeSession, CodeView  # noqa: E402
+from .settings import (DirectPage, Page, SettingsPage,  # noqa: E402
+                       SetupPage, TrustedPage, esc, wrapping)
 from .topbar import State, TopBarIcon  # noqa: E402
 from .style import APP_ID, install_css  # noqa: E402
 
@@ -321,6 +321,73 @@ def _open_folder(folder: Path) -> None:
         log.warning("could not open %s: %s", folder, exc)
 
 
+class CodePage(Page):
+    """The QR code, for a phone that does not show up by itself."""
+
+    def build(self) -> None:
+        self.column.set_valign(Gtk.Align.CENTER)
+        self.view = CodeView(self._choose, self.restart)
+        self.column.append(self.view)
+        self.session: CodeSession | None = None
+        self._idents: dict[QrInvitation, str] = {}
+
+    def on_screen(self, visible: bool) -> None:
+        """Only while it is the page in view is there a valid code."""
+        if visible and self.session is None:
+            self.restart()
+        elif not visible:
+            self.stop()
+
+    def restart(self) -> None:
+        self.stop()
+        self.session = CodeSession(self.view, self._run, self._sending,
+                                   self.window._staged)
+
+    def stop(self) -> None:
+        if self.session is not None:
+            self.session.close()
+            self.session = None
+
+    def _choose(self) -> None:
+        self.window._choose_files("Choose Files to Send",
+                                  self.window.stage_files)
+
+    def files_changed(self, files: list[Path]) -> None:
+        if self.session is not None:
+            self.session.set_files(files)
+
+    def _run(self, invitation: QrInvitation, session: CodeSession) -> Any:
+        service, loop = self.app.service, self.app.asyncio_thread.loop
+        ident = self._idents[invitation] = service.new_session_id()
+
+        def after(_result, exc: BaseException | None) -> None:
+            self._idents.pop(invitation, None)
+            row = self.window._active.get(ident)
+            if exc is None:
+                return
+            if row is not None:
+                self.window.on_transfer_error(ident, row.device,
+                                              describe_error(exc))
+            elif isinstance(exc, QrError):
+                session.failed(invitation, str(exc))
+
+        return self.app.asyncio_thread.run_coroutine(
+            service.send_by_code(
+                invitation,
+                lambda peer: session.files_for(loop, invitation, peer),
+                ident), after)
+
+    def _sending(self, invitation: QrInvitation, peer: Peer,
+                 files: list[Path]) -> None:
+        self.window._add_send_row(self._idents[invitation], peer, files)
+        idle(self._leave)
+
+    def _leave(self) -> None:
+        self.window._set_staged([])
+        if self.window.nav.get_visible_page() is self:
+            self.window.nav.pop()
+
+
 class NearShareWindow(Adw.ApplicationWindow):
     """The single main window; closing it hides rather than destroys it
     (see NearShareApplication's hidden-window pattern) so the service
@@ -368,6 +435,7 @@ class NearShareWindow(Adw.ApplicationWindow):
             ("clear-transfers", lambda *_: self._clear_finished()),
             ("look-again", lambda *_: self._look_again()),
             ("shortcuts", lambda *_: self._show_shortcuts()),
+            ("show-qr", lambda *_: self._show_qr()),
         ):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", handler)
@@ -411,6 +479,7 @@ class NearShareWindow(Adw.ApplicationWindow):
         places = Gio.Menu()
         places.append("Settings", "app.settings")
         places.append("Trusted Devices", "app.trusted")
+        places.append("QR Code", "win.show-qr")
         if not cli._in_flatpak():
             places.append("Direct Mode", "app.direct")
         menu.append_section(None, places)
@@ -468,11 +537,11 @@ class NearShareWindow(Adw.ApplicationWindow):
             "trusted": TrustedPage(self, "Trusted Devices", "trusted"),
             "setup": SetupPage(self, "Setup", "setup"),
             "direct": DirectPage(self, "Direct Mode", "direct"),
+            "qr": CodePage(self, "QR Code", "qr"),
         }
         for page in self.pages.values():
             self.nav.add(page)
-        self.nav.connect("notify::visible-page",
-                         lambda *_: self._sync_sending_moment())
+        self.nav.connect("notify::visible-page", self._on_page_changed)
 
         left_scroller = scroller(self._left_column)
         self._left_header = Adw.HeaderBar(
@@ -553,6 +622,11 @@ class NearShareWindow(Adw.ApplicationWindow):
         """A page other than the home page is open."""
         page = self.nav.get_visible_page()
         return page is not None and page.get_tag() != "home"
+
+    def _on_page_changed(self, *_args) -> None:
+        self._sync_sending_moment()
+        self.pages["qr"].on_screen(
+            self.nav.get_visible_page() is self.pages["qr"])
 
     def open_page(self, tag: str) -> None:
         """Go to a page; back leads to where one came from."""
@@ -733,6 +807,9 @@ class NearShareWindow(Adw.ApplicationWindow):
 
     def _on_close_request(self, _window: Adw.ApplicationWindow) -> bool:
         self.pages["settings"].apply_name()
+        if self.nav.get_visible_page() is self.pages["qr"]:
+            self.pages["qr"].stop()  # out of sight, out of use
+            self.nav.pop_to_tag("home")
         self.set_visible(False)
         self.app.window_closed()
         return True  # the application decides whether to go on
@@ -826,6 +903,7 @@ class NearShareWindow(Adw.ApplicationWindow):
         self._staged = files
         self.devices.set_files(files)
         self._sync_staged_hint()
+        self.pages["qr"].files_changed(files)
 
     def _sync_staged_hint(self) -> None:
         self.tray.set_files(self._staged,
@@ -917,51 +995,7 @@ class NearShareWindow(Adw.ApplicationWindow):
             self.app.service.send_files(peer, files, session), after)
 
     def _show_qr(self) -> None:
-        """For a phone that does not show up: it scans a code and then does."""
-        if not self._staged:
-            def chosen(paths: list[Path]) -> None:
-                self.stage_files(paths)
-                if self._staged:
-                    self._show_qr()
-
-            self._choose_files("Choose Files to Send", chosen)
-            return
-        files = self._staged
-        service = self.app.service
-        running: dict[str, Any] = {}
-
-        def stop() -> None:
-            running["invitation"].close()
-            running["task"].cancel()
-
-        def start() -> None:
-            session = service.new_session_id()
-            invitation = running["invitation"] = QrInvitation()
-            dialog.show_code(invitation.url)
-
-            def scanned(peer: Peer) -> None:
-                dialog.finish()
-                if self._staged == files:
-                    self._set_staged([])
-                self._add_send_row(session, peer, files)
-
-            def after(_result, exc: BaseException | None) -> None:
-                if exc is None or running["invitation"] is not invitation:
-                    return
-                if session in self._active:
-                    self.on_transfer_error(
-                        session, self._active[session].device,
-                        describe_error(exc))
-                elif isinstance(exc, QrError):
-                    dialog.show_problem(str(exc))
-
-            running["task"] = self.app.asyncio_thread.run_coroutine(
-                service.send_by_code(invitation, files, session,
-                                     lambda peer: idle(scanned, peer)), after)
-
-        dialog = QrDialog(stop, start)
-        start()
-        dialog.present(self)
+        self.open_page("qr")
 
     def _add_send_row(self, session: str, peer: Peer,
                       files: list[Path]) -> None:
@@ -970,7 +1004,9 @@ class NearShareWindow(Adw.ApplicationWindow):
             now = next((p for p in self.devices.peers.values()
                         if p.device_name == peer.device_name), None)
             if now is None:
-                self.toast(f"{peer.device_name} is no longer nearby")
+                # Perhaps it never was visible and only scanned a code.
+                self._set_staged(self._sendable(files))
+                self.open_page("qr")
                 return
             still_there = self._sendable(files)
             if still_there:

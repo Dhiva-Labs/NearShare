@@ -29,7 +29,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Awaitable, Callable
 
 from . import names
 from .ble import BleAdvertiser, BleScanner, BleUnavailable
@@ -39,7 +39,8 @@ from .connection import (MAX_DEVICE_NAME_CHARS, Events, InboundConnection,
                          random_endpoint_id)
 from .mdns import (Advertiser, Browser, Peer, _interfaces, _local_addresses,
                    loopback_only)
-from .qr import SETTLE_SECONDS, VALID_SECONDS, QrError, QrInvitation
+from .qr import (CHOOSING_SECONDS, SETTLE_SECONDS, VALID_SECONDS, QrError,
+                 QrInvitation)
 from .trust import TrustStore
 
 log = logging.getLogger("nearshare.service")
@@ -528,14 +529,20 @@ class NearShareService:
             except Exception as exc:
                 log.warning("cannot advertise yet: %s", exc)
 
-    async def send_by_code(self, invitation: QrInvitation, files: list[Path],
-                           session: str,
-                           on_scanned: Callable[[Peer], None]) -> None:
+    async def send_by_code(
+            self, invitation: QrInvitation,
+            files: list[Path] | Callable[[Peer], Awaitable[list[Path]]],
+            session: str, on_scanned: Callable[[Peer], None] | None = None,
+            ) -> None:
         """Wait for the device that scans the code, then send it the files.
+        These may be chosen only then: a function is awaited for them.
 
-        Raises QrError if nobody did in time, or more than one device.
+        Raises QrError if nobody scanned in time, or more than one device.
         """
-        first: asyncio.Future = asyncio.get_running_loop().create_future()
+        loop = asyncio.get_running_loop()
+        first, second = loop.create_future(), loop.create_future()
+        latest: list[Peer] = []
+        names_told: list[str] = []  # by a phone that hides its name
 
         def look(peers: dict[str, Peer]) -> None:
             # Also after the first answer: a second one stops everything,
@@ -545,23 +552,43 @@ class NearShareService:
                 if name is None:
                     continue
                 invitation.hosts.add(peer.host)
+                name = clean_text(name, MAX_DEVICE_NAME_CHARS)
+                if name:
+                    names_told[:] = [name]
+                # Where the phone is by the time the files are chosen.
+                latest[:] = [dataclasses.replace(peer, device_name=(
+                    names_told or [peer.device_name])[0])]
                 if not first.done():
-                    name = clean_text(name, MAX_DEVICE_NAME_CHARS)
-                    first.set_result(dataclasses.replace(
-                        peer, device_name=name or peer.device_name))
+                    first.set_result(None)
+                if len(invitation.hosts) > 1 and not second.done():
+                    second.set_result(None)
 
         self._watchers.append(look)
+        choosing = None
         try:
             look(self.browser.peers)
             try:
-                peer = await asyncio.wait_for(first, VALID_SECONDS)
+                await asyncio.wait_for(first, VALID_SECONDS)
             except asyncio.TimeoutError:
                 raise QrError("nobody scanned the code in time") from None
             await asyncio.sleep(SETTLE_SECONDS)
             invitation.claim()
-            on_scanned(peer)
-            await self.send_files(peer, files, session, invitation)
+            if on_scanned is not None:
+                on_scanned(latest[0])
+            if callable(files):
+                choosing = asyncio.ensure_future(files(latest[0]))
+                await asyncio.wait({choosing, second},
+                                   timeout=CHOOSING_SECONDS,
+                                   return_when=asyncio.FIRST_COMPLETED)
+                invitation.check_single()
+                if not choosing.done():
+                    raise QrError("the phone has waited long enough. Show "
+                                  "a new code")
+                files = choosing.result()
+            await self.send_files(latest[0], files, session, invitation)
         finally:
+            if choosing is not None:
+                choosing.cancel()
             self._watchers.remove(look)
             invitation.close()
 

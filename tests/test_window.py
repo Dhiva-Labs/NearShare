@@ -43,7 +43,6 @@ if SKIP is None:
     from nearshare.proto import wire_format_pb2 as wf
     from nearshare.ui import app as app_mod, picker
     from nearshare.ui.nearby import identity
-    from nearshare.ui.qrdialog import QrDialog
     from tests.fake_desktop import Notifications
     from tests.test_hostile_peer import introduction
     from nearshare.core.trust import TrustStore
@@ -433,7 +432,11 @@ def test_send(app, outside: Outside) -> None:
     window.update_peers({})
     row.retry_button.emit("clicked")
     pump(0.1)
-    assert not window._active
+    # Out of sight: the files are kept, and a code is the next step.
+    assert not window._active and window._staged == files[:1]
+    assert window.nav.get_visible_page() is window.pages["qr"]
+    window.nav.pop()
+    window._set_staged([])
     window._clear_finished()
     assert not window.transfers_group.get_visible()
     print("send: PIN, declined, tried again, cancelled, unreachable")
@@ -466,45 +469,94 @@ def test_qr_code(app, outside: Outside) -> None:
         app.asyncio_thread.loop.call_soon_threadsafe(
             service._peers_changed, {f"scan-{host}": peer})
 
-    def shown() -> str:
-        wait_for(lambda: isinstance(window.get_visible_dialog(), QrDialog))
-        pump(0.3)
-        return window.get_visible_dialog()._code.text
+    page = window.pages["qr"]
+    view = page.view
 
+    def shown() -> str:
+        wait_for(lambda: view.state == "waiting" and view.code.get_mapped())
+        pump(0.05)
+        return view.code.text
+
+    def chooser(paths: list[Path] | None):
+        """In place of the file dialog: what is chosen, or None for closing
+        it without a choice."""
+        def choose(_title, on_files) -> None:
+            asked.append(1)
+            if paths:
+                on_files(paths)
+        return mock.patch.object(window, "_choose_files", choose)
+
+    asked: list[int] = []
     target = outside.do(start_target("Pixel"))
-    window.stage_files([path])
-    window._show_qr()
-    announce(ScanningPhone(shown()).token, target.port)
+
+    # No files: the code is there at once, without any question.
+    with chooser(None):
+        window.activate_action("win.show-qr", None)
+        code = shown()
+        assert not asked and window.get_visible_dialog() is None
+        assert view.early_button.get_mapped()
+        announce(ScanningPhone(code).token, target.port)
+        wait_for(lambda: view.state == "ready")
+        assert view._title.get_label() == "Pixel is ready"
+        assert not view.code.get_visible() and not window._active
+        # The file dialog closed without a choice: still ready.
+        view.main_button.emit("clicked")
+        pump(0.1)
+        assert asked and view.state == "ready"
+    with chooser([path]):
+        view.main_button.emit("clicked")
     wait_for(lambda: window._completed)
     row = window._completed[-1]
-    wait_for(lambda: window.get_visible_dialog() is None)
-    assert not window._staged
     assert row.subtitle_label.get_label().startswith("Sent"), \
         row.subtitle_label.get_label()
+    wait_for(lambda: not window.away)
+    assert not window._staged
 
-    # Two devices answer: said in the dialog, and a new code is one click.
-    window.stage_files([path])
+    # Files chosen on the page before anybody scans, and dropped on it.
+    window._show_qr()
+    code = shown()
+    with chooser([path]):
+        view.early_button.emit("clicked")
+    assert "for the phone.txt" in view._files.get_label()
+    assert shown() == code, "the code stays"
+    # A new one comes before this one runs out; both are good for a while.
+    page.session._new_code()
+    assert shown() != code
+    done = len(window._completed)
+    announce(ScanningPhone(code).token, target.port)
+    wait_for(lambda: len(window._completed) > done)
+    wait_for(lambda: not window.away and not service._watchers)
+
+    # Two devices answer: said on the page, and a new code is one click.
     window._show_qr()
     first = shown()
     phone = ScanningPhone(first)
     announce(phone.token, target.port)
+    wait_for(lambda: view.state == "ready")
     announce(phone.token, target.port, host="127.0.0.2")
-    dialog = window.get_visible_dialog()
-    wait_for(lambda: dialog._again.get_visible())
-    assert not dialog._code.get_visible()
-    press(dialog, "Show a New Code")
+    wait_for(lambda: view.state == "problem")
+    assert not window._active and not view.code.get_visible()
+    view.again_button.emit("clicked")
     assert shown() != first
-    # Closed: the key is gone, a late answer changes nothing.
+    # Left: the key is gone, a late answer changes nothing.
     phone = ScanningPhone(shown())
-    dialog.force_close()
+    window.nav.pop()
     wait_for(lambda: not service._watchers)
     announce(phone.token, target.port)
     pump(0.3)
-    assert not window._active and window._staged
-    window._set_staged([])
+    assert not window._active and page.session is None
+    # The window closed over it: the same.
+    window._show_qr()
+    shown()
+    window.close()
+    wait_for(lambda: not service._watchers)
+    app.show([])
+    assert not window.away
     window._clear_finished()
+    for key in list(window.card.moments):
+        window.card.drop(key)
     outside.do(target.stop())
-    print("QR code: scanned and sent, two answers refused, closed")
+    print("QR code: at once, files before or after, two answers refused, left")
 
 
 def test_trusted_device(app, outside: Outside, desk: "Notifications") -> None:
@@ -715,6 +767,23 @@ def test_send_window() -> None:
     window._on_device_clicked("p")
     window.show_result(True, None)
     assert not window.back_button.get_visible()
+
+    # The code is a page of this window too. Back and Escape leave it.
+    window._back_to_peers()
+    window._show_qr()
+    assert window.stack.get_visible_child_name() == "code"
+    assert window.code_view.state == "waiting" and window._back.get_visible()
+    assert "one.txt" in window.code_view._files.get_label()
+    assert not window.code_view.early_button.get_visible()
+    session = window._session
+    window._back.emit("clicked")
+    assert session.closed and window.stack.get_visible_child_name() == "peers"
+    window._show_qr()
+    session = window._session
+    peer = Peer("p", "", "Pixel", 1, "127.0.0.1", 1)
+    given: list = []
+    session._scanned(next(iter(session._runs)), peer, given.append)
+    assert given == [[TMP / "one.txt"]] and window._sending()
     pump(0.2)
     window.close()
 

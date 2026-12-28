@@ -98,7 +98,7 @@ from ..core.service import (NearShareService, control_socket_path,  # noqa: E402
 from ..core.qr import QrInvitation  # noqa: E402
 from ..core.trust import TrustStore  # noqa: E402
 from . import prefs  # noqa: E402
-from .qrdialog import QrDialog  # noqa: E402
+from .qrpanel import CodeSession, CodeView  # noqa: E402
 from .style import APP_ID, install_css  # noqa: E402
 from .asyncio_glue import (AsyncioThread, Coalescer,  # noqa: E402
                            bridge_future_to_asyncio, idle)
@@ -174,7 +174,12 @@ class PickerWindow(Adw.ApplicationWindow):
         self.window_title = Adw.WindowTitle(
             title=(f"Send {count_files(count)}" if count
                    else "Send with NearShare"))
-        toolbar_view.add_top_bar(Adw.HeaderBar(title_widget=self.window_title))
+        header = Adw.HeaderBar(title_widget=self.window_title)
+        self._back = Gtk.Button(icon_name="go-previous-symbolic",
+                                tooltip_text="Back", visible=False)
+        self._back.connect("clicked", lambda _b: self._leave_code())
+        header.pack_start(self._back)
+        toolbar_view.add_top_bar(header)
 
         self.stack = Gtk.Stack(vexpand=True,
                                transition_type=Gtk.StackTransitionType.CROSSFADE)
@@ -183,13 +188,23 @@ class PickerWindow(Adw.ApplicationWindow):
         self.stack.add_named(self._build_peers_page(), "peers")
         self.stack.add_named(self._build_progress_page(), "progress")
         self.stack.add_named(self._build_nothing_page(), "nothing")
+        self.code_view = CodeView(None, self._show_qr)
+        for side in ("top", "bottom", "start", "end"):
+            self.code_view.set_property(f"margin-{side}", 12)
+        self.code_view.set_valign(Gtk.Align.CENTER)
+        self.stack.add_named(Gtk.ScrolledWindow(
+            child=self.code_view, hscrollbar_policy=Gtk.PolicyType.NEVER),
+            "code")
+        self._session: CodeSession | None = None
         self.stack.set_visible_child_name("peers" if self.files else "nothing")
 
-        # Escape closes, like any other dialog.
+        # Escape closes, like any other dialog; from the code it goes back.
         keys = Gtk.ShortcutController()
         keys.add_shortcut(Gtk.Shortcut.new(
             Gtk.ShortcutTrigger.parse_string("Escape"),
-            Gtk.CallbackAction.new(lambda *_: (self.close(), True)[1])))
+            Gtk.CallbackAction.new(lambda *_: (
+                self._leave_code() if self._back.get_visible()
+                else self.close(), True)[1])))
         self.add_controller(keys)
 
     def _build_nothing_page(self) -> Gtk.Widget:
@@ -304,31 +319,23 @@ class PickerWindow(Adw.ApplicationWindow):
     # ---------------------------------------------------------- sending
 
     def _show_qr(self) -> None:
-        running: dict[str, Any] = {}
+        self._end_code()
+        self._session = CodeSession(
+            self.code_view, self.app.start_qr_send,
+            lambda _invitation, peer, _files: self._show_sending(peer),
+            self.files)
+        self._back.set_visible(True)
+        self.stack.set_visible_child_name("code")
 
-        def start() -> None:
-            invitation = running["invitation"] = QrInvitation()
-            dialog.show_code(invitation.url)
+    def _end_code(self) -> None:
+        if self._session is not None:
+            self._session.close()
+            self._session = None
 
-            def scanned(peer: Peer) -> None:
-                dialog.finish()
-                self._show_sending(peer)
-
-            def failed(message: str) -> None:
-                if self._sending():
-                    self.show_result(False, message)
-                elif running["invitation"] is invitation:
-                    dialog.show_problem(message)
-
-            self.app.start_qr_send(invitation, self.files, scanned, failed)
-
-        def stop() -> None:
-            running["invitation"].close()
-            self.app.cancel_send()
-
-        dialog = QrDialog(stop, start)
-        start()
-        dialog.present(self)
+    def _leave_code(self) -> None:
+        self._end_code()
+        self._back.set_visible(False)
+        self.stack.set_visible_child_name("peers")
 
     def _start_send(self, peer: Peer) -> None:
         self._show_sending(peer)
@@ -346,6 +353,7 @@ class PickerWindow(Adw.ApplicationWindow):
         self.cancel_button.set_visible(True)
         self.back_button.set_visible(False)
         self.close_button.set_visible(False)
+        self._back.set_visible(False)
         self.stack.set_visible_child_name("progress")
 
     def _back_to_peers(self) -> None:
@@ -435,6 +443,7 @@ class PickerApplication(Adw.Application):
         self.device_name: str | None = None
         self._closed = False
         self._send_future = None
+        self._qr_futures: dict[QrInvitation, Any] = {}
         # Only the newest progress figure matters, a few times a second.
         self._progress = Coalescer(
             lambda _key, value: self._safe_window_call(
@@ -534,39 +543,49 @@ class PickerApplication(Adw.Application):
         self._send_future = self.asyncio_thread.run_coroutine(
             self._run_send(peer, files))
 
-    def start_qr_send(self, invitation: QrInvitation, files: list[Path],
-                      on_scanned, on_failed) -> None:
+    def start_qr_send(self, invitation: QrInvitation,
+                      session: CodeSession) -> Any:
         """Always with a search of our own: the answer to the code is not
         among what the running app tells about the devices it sees."""
         service = NearShareService(
             device_name=self.device_name or prefs.device_name(),
             events=self._events())
+        loop = self.asyncio_thread.loop
 
         async def run() -> None:
             await service.browser.start()
             try:
                 await service.send_by_code(
-                    invitation, files, service.new_session_id(),
-                    lambda peer: idle(on_scanned, peer))
+                    invitation,
+                    lambda peer: session.files_for(loop, invitation, peer),
+                    service.new_session_id())
             finally:
                 await service.browser.stop()
 
         def after(_result, exc: BaseException | None) -> None:
-            self._progress.drop("send")
-            if exc is None:
-                self._safe_window_call("show_result", True, None)()
-            elif not isinstance(exc, (asyncio.CancelledError, CancelledError)):
-                on_failed(describe_error(exc))
-            elif self.window is not None and self.window._sending():
-                self.window.show_result(False, None)
+            if self.window is None:
+                return
+            cancelled = isinstance(exc, (asyncio.CancelledError,
+                                         CancelledError))
+            if session.sending == invitation:
+                self._progress.drop("send")
+                self.window.show_result(
+                    exc is None,
+                    None if exc is None or cancelled else describe_error(exc))
+            elif exc is not None and not cancelled:
+                session.failed(invitation, describe_error(exc))
 
-        self._send_future = self.asyncio_thread.run_coroutine(run(), after)
+        self._qr_futures[invitation] = future = \
+            self.asyncio_thread.run_coroutine(run(), after)
+        return future
 
     def cancel_send(self) -> None:
         """Stop the send in progress. The connection says goodbye to the
         receiver as the cancelled task unwinds."""
-        if self._send_future is not None and not self._send_future.done():
-            self._send_future.cancel()
+        for future in (self._send_future, *self._qr_futures.values()):
+            if future is not None and not future.done():
+                future.cancel()
+        self._qr_futures.clear()
 
     async def _ask_unproven(self, device: str, pin: str) -> bool:
         future, set_result = bridge_future_to_asyncio(self.asyncio_thread.loop)

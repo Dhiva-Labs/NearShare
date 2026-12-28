@@ -27,7 +27,7 @@ What this does not give: a proof, inside the session, that the *receiver*
 scanned the code. Google's description says there is one, but not how it is
 computed. The record is all there is, and everybody on the network can read
 and repeat a record. Therefore: a new key for every code, valid for a short
-time and for one transfer; and as soon as a second address answers with the
+time and for one device; and as soon as a second address answers with the
 same record, nothing is sent to anyone.
 """
 
@@ -50,6 +50,8 @@ URL = "https://quickshare.google/qrcode#key="
 VALID_SECONDS = 120.0
 # After the first device has answered, how long to wait for a second one.
 SETTLE_SECONDS = 1.5
+# How long the device that scanned it waits for its files at most.
+CHOOSING_SECONDS = 600.0
 
 
 class QrError(Exception):
@@ -100,7 +102,10 @@ class QrInvitation:
         self.check_single()
         if not self.usable:
             raise QrError("this code is no longer valid; show a new one")
+        # From here on only this one device counts, and there is the time a
+        # person needs to choose files.
         self._claimed = True
+        self._deadline = time.monotonic() + CHOOSING_SECONDS
 
     def check_single(self) -> None:
         if len(self.hosts) > 1:

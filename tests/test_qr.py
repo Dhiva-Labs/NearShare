@@ -285,11 +285,65 @@ async def test_reused_and_late() -> None:
     print("reused, expired and closed codes: nothing happens")
 
 
+async def test_files_after_scanning() -> None:
+    """The code is shown before anybody has chosen a file."""
+    path = Path(tempfile.mkdtemp()) / "later.txt"
+    path.write_text("hello")
+
+    async def scanned_by(target) -> tuple[Laptop, asyncio.Future]:
+        laptop = Laptop()
+        laptop.task.cancel()
+        await asyncio.gather(laptop.task, return_exceptions=True)
+        laptop.code = QrInvitation()
+        laptop.phone = Phone(laptop.code.url)
+        chosen: asyncio.Future = asyncio.get_running_loop().create_future()
+        asked = asyncio.Event()
+
+        async def choose(_peer) -> list[Path]:
+            asked.set()
+            return await chosen
+
+        laptop.task = asyncio.ensure_future(laptop.service.send_by_code(
+            laptop.code, choose, "s"))
+        await asyncio.sleep(0.05)
+        laptop.announce(target.service.port, laptop.phone.token)
+        await asyncio.wait_for(asked.wait(), 5)
+        return laptop, chosen
+
+    async with Receiver() as target:
+        # Choosing takes longer than a code is valid, and the phone has
+        # moved to another port by then.
+        with mock.patch.object(qr, "VALID_SECONDS", 0.5):
+            laptop, chosen = await scanned_by(target)
+            laptop.announce(1, laptop.phone.token)
+            await asyncio.sleep(0.7)
+            laptop.announce(target.service.port, laptop.phone.token)
+            chosen.set_result([path])
+            await asyncio.wait_for(laptop.task, 30)
+        await target.idle()
+        assert target.files() == ["later.txt"]
+
+        # A second answer while somebody is choosing: noticed at once.
+        laptop, chosen = await scanned_by(target)
+        asked = len(target.asked)
+        laptop.announce(target.service.port, laptop.phone.token,
+                        host="127.0.0.2", key="b")
+        await laptop.refused("more than one device")
+        assert chosen.cancelled() and not laptop.service._watchers
+
+        with mock.patch("nearshare.core.service.CHOOSING_SECONDS", 0.3):
+            laptop, chosen = await scanned_by(target)
+            await laptop.refused("waited long enough")
+        assert not laptop.code.usable and len(target.asked) == asked
+    print("files after scanning: sent, with every rule still in force")
+
+
 async def amain() -> None:
     with mock.patch("nearshare.core.service.SETTLE_SECONDS", 0.2):
         await test_scan_and_send()
         await test_second_device()
         await test_reused_and_late()
+        await test_files_after_scanning()
 
 
 def main() -> int:
