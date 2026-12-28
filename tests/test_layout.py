@@ -317,6 +317,8 @@ def test_pages_and_card(app, pictures: Path | None) -> None:
             where = f"{size[0]}x{size[1]}, text {scale:.0%}, {language}"
             for tag in ("home", *window.pages):
                 window.nav.pop_to_tag("home")
+                window._set_staged([Path("/usr/bin/env")] if tag == "qr"
+                                   else [])
                 if tag != "home":
                     window.open_page(tag)
                 if tag == "direct":
@@ -365,6 +367,8 @@ def test_pages_and_card(app, pictures: Path | None) -> None:
             window.nav.pop_to_tag("home")
             for tag in ("home", *window.pages):
                 window.nav.pop_to_tag("home")
+                window._set_staged([Path("/usr/bin/env")] if tag == "qr"
+                                   else [])
                 if tag != "home":
                     window.open_page(tag)
                 picture(window, pictures / f"{mode}-{label}{tag}.png")

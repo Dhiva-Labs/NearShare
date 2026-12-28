@@ -39,8 +39,7 @@ from .connection import (MAX_DEVICE_NAME_CHARS, Events, InboundConnection,
                          random_endpoint_id)
 from .mdns import (Advertiser, Browser, Peer, _interfaces, _local_addresses,
                    loopback_only)
-from .qr import (CHOOSING_SECONDS, GONE_SECONDS, SETTLE_SECONDS,
-                 VALID_SECONDS, QrError, QrGone, QrInvitation)
+from .qr import SETTLE_SECONDS, VALID_SECONDS, QrError, QrInvitation
 from .trust import TrustStore
 
 log = logging.getLogger("nearshare.service")
@@ -535,41 +534,33 @@ class NearShareService:
             session: str, on_scanned: Callable[[Peer], None] | None = None,
             ) -> None:
         """Wait for the device that scans the code, then send it the files.
-        These may be chosen only then: a function is awaited for them.
+        They have to be ready: Google's code waits 15 seconds for the list
+        after connecting, then gives up. A function is awaited for the list as
+        it is by then.
 
         Raises QrError if nobody scanned in time, or more than one device.
         """
-        loop = asyncio.get_running_loop()
-        first, second = loop.create_future(), loop.create_future()
+        first = asyncio.get_running_loop().create_future()
         latest: list[Peer] = []
         names_told: list[str] = []  # by a phone that hides its name
-        present = [False]
-        changed = asyncio.Event()
 
         def look(peers: dict[str, Peer]) -> None:
             # Also after the first answer: a second one stops everything,
             # up to the moment the files are announced.
-            present[0] = False
-            changed.set()
             for peer in peers.values():
                 name = invitation.read(peer.qr_record)
                 if name is None:
                     continue
-                present[0] = True
                 invitation.hosts.add(peer.host)
                 name = clean_text(name, MAX_DEVICE_NAME_CHARS)
                 if name:
                     names_told[:] = [name]
-                # Where the phone is by the time the files are chosen.
                 latest[:] = [dataclasses.replace(peer, device_name=(
                     names_told or [peer.device_name])[0])]
                 if not first.done():
                     first.set_result(None)
-                if len(invitation.hosts) > 1 and not second.done():
-                    second.set_result(None)
 
         self._watchers.append(look)
-        choosing = None
         try:
             look(self.browser.peers)
             try:
@@ -581,27 +572,9 @@ class NearShareService:
             if on_scanned is not None:
                 on_scanned(latest[0])
             if callable(files):
-                choosing = asyncio.ensure_future(files(latest[0]))
-                until = loop.time() + CHOOSING_SECONDS
-                while not choosing.done():
-                    # A phone does not wait for ever, and says goodbye. Better
-                    # to hear that now than after the files are chosen.
-                    changed.clear()
-                    news = asyncio.ensure_future(changed.wait())
-                    done, _ = await asyncio.wait(
-                        {choosing, second, news},
-                        timeout=until - loop.time() if present[0]
-                        else GONE_SECONDS,
-                        return_when=asyncio.FIRST_COMPLETED)
-                    news.cancel()
-                    invitation.check_single()
-                    if not done:
-                        raise QrGone("the phone stopped waiting")
-                files = choosing.result()
+                files = await files(latest[0])
             await self.send_files(latest[0], files, session, invitation)
         finally:
-            if choosing is not None:
-                choosing.cancel()
             self._watchers.remove(look)
             invitation.close()
 

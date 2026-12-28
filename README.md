@@ -439,11 +439,11 @@ from its name, so you recognise it; the PIN is what proves who it is.
   behind another one it does not jump up: a notification has the same text
   with Accept and Decline. After Accept the same place shows the progress and
   then Open and Show in Files. Several requests come one after the other.
-- **QR code**: **Show QR Code** shows it at once; scan it with the phone's
-  camera and open the link. Choose the files before or after. The phone need
-  not be visible or have Bluetooth on, but it has to be on the same Wi-Fi.
-  This is for sending to a phone; a phone that wants to send finds this
-  computer in its share sheet while it is visible.
+- **QR code**, to send to a phone that does not show up: choose the files,
+  then **Show QR Code**, scan it with the phone's camera and open the link.
+  The phone need not be visible or have Bluetooth on, but it has to be on the
+  same Wi-Fi. A phone that wants to send finds this computer in its share
+  sheet while it is visible.
 - **Nobody there?** Look Again (F5) starts the search over.
 - **Trust another computer**: see [Trusted devices](#trusted-devices).
 - **Settings** (the gear, or Ctrl+,) are pages of the window: the name other
@@ -633,8 +633,7 @@ covered further here.
   transfer from a device you don't recognize. Names, shapes and colours are
   no proof: anyone can choose a name.
 - **QR codes** ([qr.py](nearshare/core/qr.py)): every code has a key of its
-  own, for one device and two minutes; a new one appears in time, and the
-  phone that scanned it has ten minutes to get its files. The phone can check that it talks to
+  own, for one device and two minutes, and is renewed while it is shown. The phone can check that it talks to
   the computer whose code it scanned. The other way round there is no such
   check: the phone announces on the network that it scanned the code, and
   somebody on the same network could repeat that. If a second address does,

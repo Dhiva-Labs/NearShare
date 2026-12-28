@@ -148,15 +148,15 @@ def main_window(app, camera: Camera, files: list[Path], width: int) -> None:
         window.open_page(tag)
         camera.shoot(window, f"{number}-{tag}")
     window.nav.pop_to_tag("home")
+    window.stage_files(files)
     window._show_qr()
     camera.shoot(window, "16-qr-code")
-    code = window.pages["qr"]
-    code.session._scanned(next(iter(code.session._runs)), pixel, lambda _f: None)
-    camera.shoot(window, "17-qr-code-scanned")
-    code.session.failed(code.session._chosen, "more than one device answered "
-                        "to this code; nothing was sent. Show a new one and "
-                        "let only one device scan it")
-    camera.shoot(window, "18-qr-code-refused")
+    code = window.pages["qr"].session
+    code.failed(next(iter(code._runs)), "more than one device answered to "
+                "this code; nothing was sent. Show a new one and let only one "
+                "device scan it")
+    code._runs.clear()
+    camera.shoot(window, "17-qr-code-refused")
     window.destroy()
 
 

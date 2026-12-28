@@ -235,8 +235,9 @@ class PickerWindow(Adw.ApplicationWindow):
         tray.set_files(self.files, "pick a device")
         self.field = NearbyField(tray)
         self.field.set_vexpand(True)
-        placeholder, self._set_searching = empty_state(self._look_again,
-                                                       self._show_qr)
+        placeholder, self._set_searching, files_ready = empty_state(
+            self._look_again, self._show_qr)
+        files_ready(True)
         self.field.set_placeholder(placeholder)
         self.devices = DeviceList(self.field, self._on_device_clicked, None)
         self.devices.set_files(self.files)

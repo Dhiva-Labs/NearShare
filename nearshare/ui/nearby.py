@@ -826,9 +826,10 @@ HINTS = (
 def empty_state(on_look_again: Callable[[], None],
                 on_qr: Callable[[], None],
                 on_direct: Callable[[], None] | None = None,
-                ) -> tuple[Gtk.Widget, Callable]:
-    """The text shown while no device is there, and a function that says
-    whether the search has only just begun. Once it has gone on for a
+                ) -> tuple[Gtk.Widget, Callable, Callable]:
+    """The text shown while no device is there, a function that says whether
+    the search has only just begun, and one that says whether there are files
+    ready, without which the QR code has to begin with choosing some. Once it has gone on for a
     while: what is usually the matter, and the QR code as another way."""
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
                   valign=Gtk.Align.START, margin_start=12, margin_end=12,
@@ -856,6 +857,8 @@ def empty_state(on_look_again: Callable[[], None],
         button = Gtk.Button(label=label)
         button.connect("clicked", lambda _b, run=run: run())
         buttons.append(button)
+        if run is on_qr:
+            code = button
     for widget in (title, text, hints, buttons):
         box.append(widget)
 
@@ -865,8 +868,13 @@ def empty_state(on_look_again: Callable[[], None],
         hints.set_visible(not searching)
         buttons.set_visible(not searching)
 
+    def set_files_ready(ready: bool) -> None:
+        code.set_label("Show QR Code" if ready
+                       else "Choose Files for QR Code")
+
     set_searching(True)
-    return box, set_searching
+    set_files_ready(False)
+    return box, set_searching, set_files_ready
 
 
 def settle(seconds: int, callback: Callable[[], None]) -> int:

@@ -504,22 +504,29 @@ def test_qr_code(app, outside: Outside) -> None:
     asked: list[int] = []
     target = outside.do(start_target("Pixel"))
 
-    # No files: the code is there at once, without any question.
+    # No files: the button says that choosing comes first, and does that.
+    def label() -> str:
+        button = find(window.field._placeholder, lambda w: isinstance(
+            w, Gtk.Button) and "QR" in (w.get_label() or ""))
+        return button.get_label()
+
+    assert label() == "Choose Files for QR Code"
     with chooser(None):
         window.activate_action("win.show-qr", None)
-        code = shown()
-        assert not asked and window.get_visible_dialog() is None
-        assert view.early_button.get_mapped()
-        announce(ScanningPhone(code).token, target.port)
-        wait_for(lambda: view.state == "ready")
-        assert view._title.get_label() == "Pixel is ready"
-        assert not view.code.get_visible() and not window._active
-        # The file dialog closed without a choice: still ready.
-        view.main_button.emit("clicked")
-        pump(0.1)
-        assert asked and view.state == "ready"
+        assert asked and not window.away, "closed without a choice"
     with chooser([path]):
-        view.main_button.emit("clicked")
+        window.activate_action("win.show-qr", None)
+    assert label() == "Show QR Code"
+    code = shown()
+    assert window.get_visible_dialog() is None
+    assert "for the phone.txt" in view._files.get_label()
+    # More files while it is shown: the code stays.
+    more = TMP / "one more.txt"
+    more.write_text("x")
+    with chooser([more]):
+        view.add_button.emit("clicked")
+    assert shown() == code and " and " in view._files.get_label()
+    announce(ScanningPhone(code).token, target.port)
     wait_for(lambda: window._completed)
     row = window._completed[-1]
     assert row.subtitle_label.get_label().startswith("Sent"), \
@@ -527,14 +534,10 @@ def test_qr_code(app, outside: Outside) -> None:
     wait_for(lambda: not window.away)
     assert not window._staged
 
-    # Files chosen on the page before anybody scans, and dropped on it.
+    # A new one comes before this one runs out; both are good for a while.
+    window.stage_files([path])
     window._show_qr()
     code = shown()
-    with chooser([path]):
-        view.early_button.emit("clicked")
-    assert "for the phone.txt" in view._files.get_label()
-    assert shown() == code, "the code stays"
-    # A new one comes before this one runs out; both are good for a while.
     page.session._new_code()
     assert shown() != code
     done = len(window._completed)
@@ -542,28 +545,26 @@ def test_qr_code(app, outside: Outside) -> None:
     wait_for(lambda: len(window._completed) > done)
     wait_for(lambda: not window.away and not service._watchers)
 
-    # The phone gives up before files are chosen: a new code, and the files
-    # chosen meanwhile are kept for it.
+    # The phone gave up before the connection: trying again shows a new
+    # code, with the same files.
+    window.stage_files([path])
     window._show_qr()
     code = shown()
-    announce(ScanningPhone(code).token, target.port)
-    wait_for(lambda: view.state == "ready")
-    app.asyncio_thread.loop.call_soon_threadsafe(service._peers_changed, {})
-    wait_for(lambda: view.state == "waiting")
-    assert shown() != code and "Pixel stopped waiting" in view._title.get_label()
-    with chooser([path]):
-        view.early_button.emit("clicked")
     done = len(window._completed)
-    announce(ScanningPhone(shown()).token, target.port)
+    announce(ScanningPhone(code).token, 1)
     wait_for(lambda: len(window._completed) > done)
-    wait_for(lambda: not window.away and not service._watchers)
+    row = window._completed[-1]
+    assert row.can_retry and "refused" in row.subtitle_label.get_label()
+    wait_for(lambda: not window.away)
+    click(window, "Try Again")
+    assert shown() != code and window._staged == [path]
+    window.nav.pop()
 
     # Two devices answer: said on the page, and a new code is one click.
     window._show_qr()
     first = shown()
     phone = ScanningPhone(first)
     announce(phone.token, target.port)
-    wait_for(lambda: view.state == "ready")
     announce(phone.token, target.port, host="127.0.0.2")
     wait_for(lambda: view.state == "problem")
     assert not window._active and not view.code.get_visible()
@@ -575,7 +576,7 @@ def test_qr_code(app, outside: Outside) -> None:
     wait_for(lambda: not service._watchers)
     announce(phone.token, target.port)
     pump(0.3)
-    assert not window._active and page.session is None
+    assert not window._active and page.session is None and window._staged
     # The window closed over it: the same.
     window._show_qr()
     shown()
@@ -583,11 +584,12 @@ def test_qr_code(app, outside: Outside) -> None:
     wait_for(lambda: not service._watchers)
     app.show([])
     assert not window.away
+    window._set_staged([])
     window._clear_finished()
     for key in list(window.card.moments):
         window.card.drop(key)
     outside.do(target.stop())
-    print("QR code: at once, files before or after, two answers refused, left")
+    print("QR code: files first, renewed, tried again, two answers, left")
 
 
 def test_trusted_device(app, outside: Outside, desk: "Notifications") -> None:
@@ -805,7 +807,7 @@ def test_send_window() -> None:
     assert window.stack.get_visible_child_name() == "code"
     assert window.code_view.state == "waiting" and window._back.get_visible()
     assert "one.txt" in window.code_view._files.get_label()
-    assert not window.code_view.early_button.get_visible()
+    assert not window.code_view.add_button.get_visible()
     session = window._session
     window._back.emit("clicked")
     assert session.closed and window.stack.get_visible_child_name() == "peers"

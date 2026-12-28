@@ -40,7 +40,7 @@ from ..core.connection import (Events, PairRequest,  # noqa: E402
                                describe_error)
 from ..core.hotspot import Hotspot  # noqa: E402
 from ..core.mdns import Peer  # noqa: E402
-from ..core.qr import QrError, QrGone, QrInvitation  # noqa: E402
+from ..core.qr import QrError, QrInvitation  # noqa: E402
 from ..core.service import AlreadyRunning, NearShareService  # noqa: E402
 from ..core.trust import TrustedDevice  # noqa: E402
 from . import prefs  # noqa: E402
@@ -333,7 +333,7 @@ class CodePage(Page):
 
     def on_screen(self, visible: bool) -> None:
         """Only while it is the page in view is there a valid code."""
-        if visible and self.session is None:
+        if visible and self.session is None and self.window._staged:
             self.restart()
         elif not visible:
             self.stop()
@@ -369,8 +369,7 @@ class CodePage(Page):
                 self.window.on_transfer_error(ident, row.device,
                                               describe_error(exc))
             elif isinstance(exc, QrError):
-                session.failed(invitation, str(exc),
-                               isinstance(exc, QrGone))
+                session.failed(invitation, str(exc))
 
         return self.app.asyncio_thread.run_coroutine(
             service.send_by_code(
@@ -481,7 +480,7 @@ class NearShareWindow(Adw.ApplicationWindow):
         places = Gio.Menu()
         places.append("Settings", "app.settings")
         places.append("Trusted Devices", "app.trusted")
-        places.append("QR Code", "win.show-qr")
+        places.append("Send with QR Code…", "win.show-qr")
         if not cli._in_flatpak():
             places.append("Direct Mode", "app.direct")
         menu.append_section(None, places)
@@ -735,7 +734,7 @@ class NearShareWindow(Adw.ApplicationWindow):
         # Discovery has no "I've started looking and found nothing yet"
         # event (mdns.Browser only calls back on an actual change), so the
         # difference between searching and nobody there is a few seconds.
-        placeholder, self._set_searching = empty_state(
+        placeholder, self._set_searching, self._set_files_ready = empty_state(
             self._look_again, self._show_qr,
             None if cli._in_flatpak() else lambda: self.open_page("direct"))
         self.field.set_placeholder(placeholder)
@@ -908,6 +907,7 @@ class NearShareWindow(Adw.ApplicationWindow):
     def _set_staged(self, files: list[Path]) -> None:
         self._staged = files
         self.devices.set_files(files)
+        self._set_files_ready(bool(files))
         self._sync_staged_hint()
         self.pages["qr"].files_changed(files)
 
@@ -1006,7 +1006,18 @@ class NearShareWindow(Adw.ApplicationWindow):
             self.app.service.send_files(peer, files, session), after)
 
     def _show_qr(self) -> None:
-        self.open_page("qr")
+        """For a phone that does not show up. The files come first, see
+        qrpanel.py; the button says so while there are none."""
+        if self._staged:
+            self.open_page("qr")
+            return
+
+        def chosen(paths: list[Path]) -> None:
+            self.stage_files(paths)
+            if self._staged:
+                self.open_page("qr")
+
+        self._choose_files("Choose Files for the QR Code", chosen)
 
     def _add_send_row(self, session: str, peer: Peer,
                       files: list[Path], by_code: bool = False) -> None:
@@ -1014,16 +1025,16 @@ class NearShareWindow(Adw.ApplicationWindow):
             # The same device may be back under another address by now.
             now = next((p for p in self.devices.peers.values()
                         if p.device_name == peer.device_name), None)
+            still_there = self._sendable(files)
+            if not still_there:
+                return
+            self._remove_row(row)
             if now is None or by_code:
                 # Perhaps it never was visible and only scanned a code; that
                 # code is used up.
-                self._remove_row(row)
-                self._set_staged(self._sendable(files))
+                self._set_staged(still_there)
                 self.open_page("qr")
-                return
-            still_there = self._sendable(files)
-            if still_there:
-                self._remove_row(row)
+            else:
                 self._start_send(now, still_there)
 
         self._add_row(session, _TransferRow(

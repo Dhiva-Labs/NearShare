@@ -50,10 +50,6 @@ URL = "https://quickshare.google/qrcode#key="
 VALID_SECONDS = 120.0
 # After the first device has answered, how long to wait for a second one.
 SETTLE_SECONDS = 1.5
-# How long the device that scanned it waits for its files at most.
-CHOOSING_SECONDS = 600.0
-# How long it may be missing meanwhile before it counts as gone.
-GONE_SECONDS = 4.0
 
 
 class QrError(Exception):
@@ -63,10 +59,6 @@ class QrError(Exception):
 def _derive(key: bytes, info: bytes) -> bytes:
     return HKDF(algorithm=hashes.SHA256(), length=16, salt=None,
                 info=info).derive(key)
-
-
-class QrGone(QrError):
-    """The phone scanned the code, and left before it got its files."""
 
 
 class QrInvitation:
@@ -108,10 +100,7 @@ class QrInvitation:
         self.check_single()
         if not self.usable:
             raise QrError("this code is no longer valid; show a new one")
-        # From here on only this one device counts, and there is the time a
-        # person needs to choose files.
         self._claimed = True
-        self._deadline = time.monotonic() + CHOOSING_SECONDS
 
     def check_single(self) -> None:
         if len(self.hosts) > 1:

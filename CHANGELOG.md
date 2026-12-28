@@ -32,10 +32,9 @@ shared one version number since then; the Debian package keeps its own `~noble1`
 - Dependencies: cryptography 51.0.1, zeroconf 0.154.1, protobuf 7.37.1.
 
 ### Added
-- Send with a QR code to a phone that does not show up: the phone scans it and receives, without
-  being visible to others first. Files can be chosen before or after scanning. Each code is good for
-  one device and two minutes, and is renewed while it is shown. If the phone stops waiting before
-  files are chosen, the window says so and shows a new code.
+- Send with a QR code to a phone that does not show up: choose the files, show the code, scan it.
+  The phone need not be visible to others. Each code is good for one device and two minutes, and is
+  renewed while it is shown.
 - An icon in the top bar (Ubuntu, KDE, Xfce, MATE, Cinnamon) that shows whether this computer is
   visible, a running transfer or a waiting request, with a menu.
 - Stay visible for ten minutes or an hour instead of always.

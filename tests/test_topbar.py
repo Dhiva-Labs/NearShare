@@ -14,11 +14,17 @@ import subprocess
 import sys
 import time
 
-import nearshare.__main__  # noqa: F401  (makes gi importable)
-from gi.repository import GLib
+SKIP = None
+try:
+    import nearshare.__main__  # noqa: F401  (makes gi importable)
+    from gi.repository import GLib
 
-from nearshare.ui.topbar import ITEM_PATH, MENU_PATH, State, TopBarIcon
-from tests.fake_desktop import Panel, connect
+    from nearshare.ui.topbar import ITEM_PATH, MENU_PATH, State, TopBarIcon
+    from tests.fake_desktop import Panel, connect
+except (ImportError, ValueError, SystemExit) as problem:
+    # As in the CI job that only has Python; the one that installs the
+    # package runs this with everything there.
+    SKIP = str(problem).splitlines()[0]
 
 ITEM, MENU = "org.kde.StatusNotifierItem", "com.canonical.dbusmenu"
 
@@ -31,8 +37,8 @@ def wait_for(condition, timeout: float = 10) -> None:
         time.sleep(0.002)
 
 
-def ask(panel: Panel, name: str, path: str, interface: str, method: str,
-        args: GLib.Variant | None = None):
+def ask(panel: "Panel", name: str, path: str, interface: str, method: str,
+        args: "GLib.Variant | None" = None):
     """As a panel does; our side answers from the same main loop."""
     got: list = []
 
@@ -65,6 +71,9 @@ def menu(panel: Panel, icon: str) -> dict:
 
 
 def main() -> int:
+    if SKIP is not None:
+        print(f"TOP BAR TESTS SKIPPED: GTK is not importable: {SKIP}")
+        return 0
     if not os.environ.get("NEARSHARE_TEST_BUS"):
         if shutil.which("dbus-run-session") is None:
             print("TOP BAR TESTS SKIPPED: no dbus-run-session")
