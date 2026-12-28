@@ -2,6 +2,8 @@
 """Render the real windows, with made-up devices, to PNG files.
 
     tools/screenshot.py OUTPUT_DIR [--width N] [--name PREFIX]
+    tools/screenshot.py OUTPUT_DIR --frames    (one transfer, frame by frame;
+                                               tools/make-gif.sh uses it)
 
 Runs the application's own classes without starting the service, so nothing
 is advertised and no network is touched. Use a virtual display and a
@@ -14,9 +16,11 @@ session bus of its own, for example:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -69,8 +73,8 @@ class Camera:
     def __init__(self, out: Path, prefix: str) -> None:
         self.out, self.prefix = out, prefix
 
-    def shoot(self, window: Gtk.Window, name: str) -> None:
-        spin(1100)
+    def shoot(self, window: Gtk.Window, name: str, wait: int = 1100) -> None:
+        spin(wait)
         width, height = window.get_width(), window.get_height()
         snapshot = Gtk.Snapshot.new()
         Gtk.WidgetPaintable.new(window).snapshot(snapshot, width, height)
@@ -127,6 +131,42 @@ def main_window(app, camera: Camera, files: list[Path], width: int) -> None:
     window.destroy()
 
 
+def transfer_frames(app, camera: Camera, files: list[Path]) -> None:
+    """Files ready, PIN, progress, done; five frames are one second."""
+    app.window = None
+    app.activate()
+    window = app.window
+    window._set_searching(False)
+    window.update_peers(peers())
+    spin(1500)
+    number = 0
+
+    def hold(frames: int) -> None:
+        nonlocal number
+        for _ in range(frames):
+            camera.shoot(window, f"{number:03d}", 200)
+            number += 1
+
+    hold(4)
+    window.stage_files(files[:1])
+    hold(7)
+    pixel = window.devices.peers["0"]
+    window._set_staged([])
+    window._start_send(pixel, files[:1])
+    session = next(iter(window._active))
+    window.on_pin(session, pixel.device_name, "4821")
+    hold(10)
+    total, speed = 47_300_000, 6_800_000
+    window.on_progress(session, 1, total)
+    row = window._active[session]
+    for step in range(1, 36):
+        row.started_at = time.monotonic() - step * 0.2
+        window.on_progress(session, min(total, int(speed * step * 0.2)), total)
+        hold(1)
+    window.on_transfer_complete(session, pixel.device_name, files[:1])
+    hold(10)
+
+
 def picker_window(app, camera: Camera, files: list[Path]) -> None:
     window = picker.PickerWindow(app, files)
     window.present()
@@ -143,6 +183,7 @@ def main() -> None:
     parser.add_argument("out", type=Path)
     parser.add_argument("--width", type=int, default=500)
     parser.add_argument("--name", default="")
+    parser.add_argument("--frames", action="store_true")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     files = []
@@ -156,7 +197,6 @@ def main() -> None:
     app.register(None)
 
     async def wait_for_ever(*_args) -> None:
-        import asyncio
         await asyncio.Event().wait()
 
     app.service.send_files = wait_for_ever
@@ -165,6 +205,11 @@ def main() -> None:
     send_app.register(None)
     schemes = {"light": Adw.ColorScheme.FORCE_LIGHT,
                "dark": Adw.ColorScheme.FORCE_DARK}
+    if args.frames:
+        Adw.StyleManager.get_default().set_color_scheme(schemes["light"])
+        transfer_frames(app, Camera(args.out, "frame-"), files)
+        sys.stdout.flush()
+        os._exit(0)
     for mode, scheme in schemes.items():
         Adw.StyleManager.get_default().set_color_scheme(scheme)
         camera = Camera(args.out, f"{args.name}{mode}-")

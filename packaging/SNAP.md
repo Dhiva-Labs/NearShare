@@ -207,21 +207,23 @@ integration, use the `.deb` or a from-source install instead (see
 
 ## Known limitations of the snap specifically
 
-- **No Nautilus right-click integration.** `bin/nearshare install`'s
-  Nautilus script and the top-level context-menu extension both need to
-  write into `~/.local/share/nautilus*`, which a strictly-confined snap
-  can't do (see above) -- and even if it could, Nautilus (unless it's
-  the very same snap) has no straightforward way to exec into another
-  confined snap's binary for a script it's running. This is a hard
-  limitation of strict confinement, not a bug: **the `.deb`/source
-  install covers Nautilus integration; the snap does not, and can't.**
+- **The right-click item needs one command.** A strictly confined snap
+  cannot write into `~/.local/share/nautilus*` or any other file manager's
+  folder (see above). `nearshare menu-script | sh` does it from outside:
+  the snap only prints the script, the person's own shell runs it. The menu
+  item then starts `/snap/bin/nearshare.send`, which is an ordinary snap
+  command. The script leaves a note in `~/snap/nearshare/common`, so the app
+  knows not to suggest it again.
+- **No desktop entry for `nearshare.send`.** Up to 1.1.0 it had one with a
+  list of MIME types, to appear under "Open With"; that made NearShare the
+  default application for every type nothing else claims. The main entry
+  takes files (`%F`) but lists no types, which is enough for "Open With".
 - **`nearshare install`/`uninstall` mostly no-op**, per the dedicated
   section above.
 - **The GNOME custom-keybinding step is unaffected** -- `cli.py`'s
-  `_print_shortcut_commands` only *prints* a `gsettings` one-liner, it
-  never writes anything itself. If you bind the shortcut yourself, point
-  it at `nearshare.toggle`'s real path, e.g.
-  `/snap/bin/nearshare toggle` (not `/snap/bin/nearshare.gui`).
+  shortcut step finds the GNOME schema missing inside the sandbox and skips
+  itself. If you bind the shortcut yourself, point
+  it at `/snap/bin/nearshare toggle` (not `/snap/bin/nearshare.gui`).
 - **Direct-mode hotspot (`nmcli`) and BLE need a manual `snap connect`**
   the first time -- see [Local install](#local-install). Without them,
   `hotspot.py`/`ble.py`'s own error handling degrades gracefully (BLE

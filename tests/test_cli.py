@@ -15,10 +15,12 @@ import argparse
 import asyncio
 import contextlib
 import io
+import json
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 from nearshare import cli
@@ -114,11 +116,10 @@ async def main() -> int:
 
         # --- peers: the browser is live, so real LAN devices may appear;
         # assert the command works and both formats agree, not emptiness.
-        import json as _json
         with _captured() as (out, err):
             rc = await _run(cli.cmd_peers, _ns(json=True))
         assert rc == 0
-        listed = _json.loads(out.getvalue())["peers"]
+        listed = json.loads(out.getvalue())["peers"]
         with _captured() as (out, err):
             rc = await _run(cli.cmd_peers, _ns())
         assert rc == 0
@@ -204,6 +205,7 @@ async def main() -> int:
     assert args.func is cli.cmd_uninstall
     print("argparse wiring: OK")
 
+    test_send()
     test_install_uninstall()
     test_snap_install()
     test_shortcut_bind_unbind()
@@ -211,6 +213,79 @@ async def main() -> int:
 
     print("\nCLI TEST PASSED")
     return 0
+
+
+# ------------------------------------------------------------------ send
+
+def test_send() -> None:
+    """`nearshare send` with the app running: the PIN is printed, the
+    result is the transfer's, and nothing times out meanwhile."""
+    tmp = Path(tempfile.mkdtemp(prefix="qs-send-test-"))
+    (tmp / "a b.txt").write_text("hello")
+    asked, accept = [], [True]
+
+    async def ask(request) -> bool:
+        asked.append(request)
+        await asyncio.sleep(0.2)
+        return accept[0]
+
+    async def go() -> None:
+        target = NearShareService("Pixel", tmp / "in",
+                                  Events(on_transfer_request=ask))
+        target.accept_while_hidden = True
+        await target.start(visible=False)
+        peers = [{"instance": "1", "name": "Pixel", "host": "127.0.0.1",
+                  "port": target.port, "type": 1},
+                 {"instance": "2", "name": "Pixel tablet",
+                  "host": "127.0.0.9", "port": 1, "type": 2}]
+        real = cli._control_request
+        cli._control_request = lambda req, timeout=0: (
+            {"device_name": "chosen name"} if req["cmd"] == "status"
+            else {"peers": peers})
+        try:
+            async def send(*argv: str) -> tuple[int, str]:
+                with _captured() as (out, err):
+                    rc = await _run(cli.main, ["send", *argv])
+                return rc, out.getvalue() + err.getvalue()
+
+            os.chdir(tmp)  # names are relative to the current folder
+            rc, text = await send("a b.txt", "--to", "pixel")
+            assert rc == 0 and "Sent 1 file to Pixel." in text, text
+            assert f"PIN: {asked[0].pin}" in text, text
+            assert asked[0].device_name == "chosen name"
+            rc, text = await send("a b.txt")
+            assert rc == 2 and "Multiple devices" in text, text
+            rc, text = await send("a b.txt", "--to", "nobody")
+            assert rc == 2 and "No device matching" in text, text
+            rc, text = await send(str(tmp), "--to", "pixel")
+            assert rc == 1 and "Folders can't be sent" in text, text
+            accept[0] = False
+            rc, text = await send("a b.txt", "--to", "pixel", "--json")
+            assert rc == 1 and "declined" in json.loads(text)["error"], text
+        finally:
+            cli._control_request = real
+            os.chdir(cli.PROJECT_ROOT)
+            await target.stop()
+
+    # main() is itself running in an event loop.
+    _in_thread(go())
+    print("send: PIN, outcome, choice of device, relative names OK")
+
+
+def _in_thread(coroutine) -> None:
+    failure: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            asyncio.run(coroutine)
+        except BaseException as exc:
+            failure.append(exc)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    if failure:
+        raise failure[0]
 
 
 # ----------------------------------------------------- fake gsettings CLI

@@ -1,3 +1,19 @@
+nearshare (1.2.0~noble1) noble; urgency=medium
+
+  * NearShare no longer becomes the default application for file types
+    nothing else claims.
+  * "Send with NearShare" in the right-click menu of Files, Nemo, Dolphin
+    and Thunar.
+  * New main window with the nearby devices around this computer; files can
+    be pasted, opened with NearShare, and sent again after a failure.
+  * Follow the computer to another network without a restart; receive files
+    with long names in any script; report every failed transfer.
+  * The Ctrl+Alt+N shortcut works with this package.
+  * Check what other devices send more strictly.
+  * See CHANGELOG.md for the full list.
+
+ -- Dhivakar R <dhivakar1010@gmail.com>  Mon, 28 Dec 2026 21:09:19 +0530
+
 nearshare (1.1.0~noble1) noble; urgency=medium
 
   * Redesigned main window: click a device or drop files on it to send,

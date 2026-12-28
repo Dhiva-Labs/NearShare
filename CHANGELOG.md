@@ -5,6 +5,51 @@ shared one version number since then; the Debian package keeps its own `~noble1`
 
 ## Unreleased
 
+## 1.2.0 - 2026-12-28
+
+### Changed
+- NearShare is never what opens a file. A desktop entry listed some sixty file types so that it
+  showed under "Open With", which also made NearShare the default application for every type nothing
+  else claimed: a double click started sharing. The entry is gone and defaults made with it stop
+  working by themselves. `nearshare fix-defaults` also cleans up the leftover entries.
+- A new main window: this computer in front, the devices nearby around it, each with a shape and
+  colour of its own. Files wait in front until you pick a device, also when only one is nearby. The PIN
+  is shown as four separate digits and progress as a ring around the device.
+- The send window opened from the right-click menu uses the same picture.
+- Incoming requests list every file with its type and size. Accept works after a moment and is no
+  longer the default button.
+- While this computer is hidden it refuses connections, instead of only not announcing itself.
+- Dependencies: cryptography 51.0.1, zeroconf 0.154.1, protobuf 7.37.1.
+
+### Added
+- "Send with NearShare" in the right-click menu of Files, Nemo, Dolphin and Thunar with the `.deb`,
+  `.rpm` and Arch packages. The snap and the Flatpak add it with one command, shown in the app:
+  `nearshare menu-script | sh`.
+- Paste files with Ctrl+V, open files with NearShare (`nearshare gui FILE...` or Open With), try a
+  failed transfer again, look for devices again (F5), open or drag received files.
+- `nearshare send` shows the PIN and waits until the transfer has finished.
+
+### Fixed
+- After joining another Wi-Fi network, or starting before there was one, NearShare could neither be
+  found nor find anyone until it was restarted.
+- Direct mode and computers with a VPN advertised an address other devices cannot reach.
+- Files with long names in non-Latin scripts could not be received.
+- A transfer cancelled by the sender, or stopped by a full disk, stayed "receiving" for ever. Every
+  failure is now reported, in words.
+- The sender is told when the receiver cancels. A file that arrives incomplete is not reported as
+  received.
+- `nearshare send photo.jpg` in the snap looked for the file in the wrong folder, and reported a
+  failure after five seconds while the transfer was still running.
+- The keyboard shortcut did nothing with the `.deb`, `.rpm` and Arch packages.
+- Messages with a device name containing `&` or `<` were not shown.
+- Two devices with the same name could end each other's transfers in the window.
+- Quitting during a transfer took several seconds; other devices kept listing this computer.
+
+### Security
+- Check what other devices send more strictly: names, sizes, and how much and how often they may ask
+  before anyone has accepted.
+- The `nearshare` command finds its own files the same way in every folder.
+
 ## 1.1.0 - 2026-11-14
 
 ### Added
