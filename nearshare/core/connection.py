@@ -33,7 +33,9 @@ from google.protobuf.message import DecodeError
 
 from ..proto import offline_wire_formats_pb2 as ow
 from ..proto import wire_format_pb2 as wf
+from . import trust as trust_mod
 from .crypto import D2DCipher, HandshakeError, Ukey2Client, Ukey2Server
+from .trust import RECEIVER, SENDER, TrustedDevice, TrustError, TrustStore
 
 log = logging.getLogger("nearshare.connection")
 
@@ -141,7 +143,7 @@ def safe_filename(name: str, fallback: str = "received-file") -> str:
 
 def describe_error(exc: BaseException) -> str:
     """What went wrong, for the person using the app."""
-    if isinstance(exc, HandshakeError):
+    if isinstance(exc, (HandshakeError, TrustError)):
         return str(exc)
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return str(exc) or "the other device stopped responding"
@@ -252,10 +254,26 @@ class TransferRequest:
     files: list[FileOffer]
     text_preview: str | None = None
     host: str = ""  # address the connection came from
+    # The trusted device that proved, in this session, that it is the
+    # sender (see trust.py). Never set because of a name or an address.
+    trusted: TrustedDevice | None = None
+    # A trusted device goes by the sender's name, but there was no proof.
+    unproven_name: bool = False
 
     @property
     def total_size(self) -> int:
         return sum(f.size for f in self.files)
+
+
+@dataclass
+class PairRequest:
+    """Two people are about to compare a PIN, once, to trust each other's
+    computers from then on."""
+    device_name: str
+    pin: str
+    host: str = ""
+    # This side started it, rather than being asked by the other.
+    ours: bool = False
 
 
 @dataclass
@@ -271,6 +289,17 @@ class Events:
     # Outbound only: the PIN is known as soon as the key exchange is done,
     # which is before the receiver's human has accepted. device, pin.
     on_pin: Callable[[str, str], None] | None = None
+    # The other side proved to be a trusted device. device, who. Comes
+    # before on_pin when sending, and instead of on_transfer_request when
+    # receiving: such a transfer is accepted without asking.
+    on_trusted: Callable[[str, TrustedDevice], None] | None = None
+    on_auto_accept: Callable[[TransferRequest], None] | None = None
+    # Outbound only: a device with the name of a trusted one did not prove
+    # to be it. device, pin. Return True to send anyway.
+    on_unproven: Callable[[str, str], Awaitable[bool]] | None = None
+    # Return True once the person has compared the PIN and agreed.
+    on_pair_request: Callable[[PairRequest], Awaitable[bool]] | None = None
+    on_paired: Callable[[TrustedDevice], None] | None = None
 
 
 class _PeerStopped(ConnectionResetError):
@@ -285,10 +314,14 @@ class _ConnectionBase:
     """Shared plumbing for both directions once encryption is up."""
 
     def __init__(self, reader: asyncio.StreamReader,
-                 writer: asyncio.StreamWriter, events: Events) -> None:
+                 writer: asyncio.StreamWriter, events: Events,
+                 trust: TrustStore | None = None) -> None:
         self.reader = reader
         self.writer = writer
         self.events = events
+        self.trust = trust
+        self.trusted: TrustedDevice | None = None
+        self._auth_string = b""
         self.cipher: D2DCipher | None = None
         self.peer_name = "Unknown device"
         self._closed = False
@@ -326,9 +359,11 @@ class _ConnectionBase:
             return frame
 
     async def _send_sharing_frame(self, sharing: wf.Frame) -> None:
+        await self._send_bytes(sharing.SerializeToString())
+
+    async def _send_bytes(self, body: bytes) -> None:
         """Sharing-layer frames ride as a BYTES payload: one data chunk
         plus an empty LAST_CHUNK marker."""
-        body = sharing.SerializeToString()
         payload_id = random.randint(1, 2**62)  # positive: Android rejects negative ids
 
         first = ow.OfflineFrame()
@@ -383,7 +418,11 @@ class _ConnectionBase:
 
     async def _recv_sharing_frame(
             self, timeout: float | None = KEEP_ALIVE_TIMEOUT) -> wf.Frame:
-        """Accumulate BYTES payload chunks until a complete sharing Frame."""
+        return wf.Frame.FromString(await self._recv_bytes(timeout))
+
+    async def _recv_bytes(
+            self, timeout: float | None = KEEP_ALIVE_TIMEOUT) -> bytes:
+        """Accumulate BYTES payload chunks until one payload is complete."""
         buffers: dict[int, bytearray] = {}
         while True:
             frame = await self._recv_encrypted(timeout)
@@ -394,9 +433,117 @@ class _ConnectionBase:
                 continue
             data = self._buffer_chunk(buffers, pt)
             if data is not None:
-                sharing = wf.Frame()
-                sharing.ParseFromString(data)
-                return sharing
+                return data
+
+    async def _paired_key_step(self, role: bytes, other: bytes,
+                               pair: bool = False) -> trust_mod.nt.Hello | None:
+        """Exchange PairedKeyEncryption and PairedKeyResult.
+
+        We hold no Google account certificates, so send random signed data
+        and report UNABLE, like NearDrop does; phones then fall back to the
+        PIN. Another NearShare may find our own addition in the frame, see
+        trust.py. Returns what the other side added.
+        """
+        pke = wf.Frame()
+        pke.version = wf.Frame.V1
+        pke.v1.type = wf.V1Frame.PAIRED_KEY_ENCRYPTION
+        pke.v1.paired_key_encryption.signed_data = os.urandom(72)
+        pke.v1.paired_key_encryption.secret_id_hash = os.urandom(6)
+        ours = pke.SerializeToString()
+        if self.trust is not None:
+            ours = trust_mod.attach(
+                ours, self.trust.hello(role, self._auth_string, pair))
+        pkr = wf.Frame()
+        pkr.version = wf.Frame.V1
+        pkr.v1.type = wf.V1Frame.PAIRED_KEY_RESULT
+        pkr.v1.paired_key_result.status = wf.PairedKeyResultFrame.UNABLE
+
+        # The sender speaks first, in both steps.
+        if role == SENDER:
+            await self._send_bytes(ours)
+        raw = await self._recv_bytes()
+        if (wf.Frame.FromString(raw).v1.type
+                != wf.V1Frame.PAIRED_KEY_ENCRYPTION):
+            raise HandshakeError("expected PAIRED_KEY_ENCRYPTION")
+        await (self._send_bytes(ours) if role == RECEIVER
+               else self._send_sharing_frame(pkr))
+        result = await self._recv_sharing_frame()
+        if result.v1.type != wf.V1Frame.PAIRED_KEY_RESULT:
+            raise HandshakeError("expected PAIRED_KEY_RESULT")
+        if role == RECEIVER:
+            await self._send_sharing_frame(pkr)
+
+        if self.trust is None:
+            return None
+        try:
+            hello = trust_mod.extract(raw)
+        except DecodeError:
+            return None  # as good as absent
+        self.trusted = self.trust.recognise(hello, other, self._auth_string)
+        return hello
+
+    async def _pair(self, role: bytes, other: bytes) -> None:
+        """Both people compare the PIN; then, and only then, the two sides
+        exchange their long-term keys inside this session."""
+        assert self.trust is not None and self.cipher is not None
+        request = PairRequest(self.peer_name, self.cipher.pin,
+                              self.writer.get_extra_info("peername")[0],
+                              ours=role == SENDER)
+        ask = self.events.on_pair_request
+        if ask is None or not await self._ask_user(ask(request)):
+            await self._send_bytes(trust_mod.nt.PairingAnswer(
+                agreed=False).SerializeToString())
+            return
+        await self._send_bytes(self.trust.pairing_answer(
+            role, self._auth_string).SerializeToString())
+        try:
+            raw = await asyncio.wait_for(self._recv_bytes(), ANSWER_TIMEOUT)
+        except asyncio.TimeoutError:
+            raise HandshakeError("nobody answered on the other device") from None
+        device = self.trust.accept_pairing(
+            trust_mod.nt.PairingAnswer.FromString(raw), other,
+            self._auth_string, self.peer_name)
+        if self.events.on_paired:
+            self.events.on_paired(device)
+
+    async def _ask_user(self, question: Awaitable[bool]) -> bool:
+        """Wait for the human's answer, the other side hanging up, or 60s.
+
+        Without watching the socket, a sender who gave up left the accept
+        dialog on screen until the timeout, and an Accept pressed in the
+        meantime went nowhere. Both early exits raise, so on_error tells
+        the UI to take the dialog down.
+        """
+        decision = asyncio.ensure_future(question)
+        gone = asyncio.ensure_future(self._peer_gone())
+        try:
+            done, _ = await asyncio.wait(
+                {decision, gone}, timeout=ANSWER_TIMEOUT,
+                return_when=asyncio.FIRST_COMPLETED)
+            if decision in done:
+                return bool(decision.result())
+            if gone in done:
+                raise ConnectionResetError("the other device cancelled")
+            raise asyncio.TimeoutError(
+                f"no answer within {ANSWER_TIMEOUT:.0f} seconds")
+        finally:
+            for task in (decision, gone):
+                task.cancel()
+            await asyncio.gather(decision, gone, return_exceptions=True)
+
+    async def _peer_gone(self) -> None:
+        """Return once the peer has closed its end of the connection.
+
+        Deliberately does not read: a read cancelled between a frame's
+        length and its body would desynchronise the stream for the
+        payloads that follow an Accept. The reader's end-of-file flag is
+        set by the transport whether or not anything is reading.
+        (StreamReader.at_eof() is no use here: it also needs the buffer
+        to be empty, and the peer's goodbye frame is sitting in it.)
+        """
+        while not (getattr(self.reader, "_eof", False)
+                   or self.reader.exception() is not None):
+            await asyncio.sleep(0.25)
 
     async def _send_cancel(self) -> None:
         """Tell the other side that the person here cancelled."""
@@ -449,13 +596,15 @@ class InboundConnection(_ConnectionBase):
 
     def __init__(self, reader: asyncio.StreamReader,
                  writer: asyncio.StreamWriter, events: Events,
-                 device_name: str, download_dir: Path) -> None:
-        super().__init__(reader, writer, events)
+                 device_name: str, download_dir: Path,
+                 trust: TrustStore | None = None) -> None:
+        super().__init__(reader, writer, events, trust)
         self.device_name = device_name
         self.download_dir = download_dir
         # Last "(n)" used per file name, so that a transfer of many files
         # with one name does not count up from 1 for each of them.
         self._copy_numbers: dict[str, int] = {}
+        self._pairing = False
 
     @property
     def host(self) -> str:
@@ -468,7 +617,10 @@ class InboundConnection(_ConnectionBase):
         try:
             await asyncio.wait_for(self._handshake(), HANDSHAKE_TIMEOUT)
             keep_alive_task = asyncio.create_task(self._send_keep_alives())
-            await self._sharing_phase()
+            if self._pairing:
+                await self._pair(RECEIVER, SENDER)
+            else:
+                await self._sharing_phase()
         except asyncio.CancelledError:
             goodbye = True
             await self._send_cancel()
@@ -505,6 +657,7 @@ class InboundConnection(_ConnectionBase):
         await self.writer.drain()
         m3 = await read_frame(self.reader, MAX_PLAINTEXT_FRAME)
         keys = server.handle_client_finish(m3)
+        self._auth_string = keys.auth_string
         self.cipher = D2DCipher(keys)
 
         # 3. Plaintext connection responses cross both ways.
@@ -523,27 +676,9 @@ class InboundConnection(_ConnectionBase):
                 ow.ConnectionResponseFrame.ACCEPT):
             raise HandshakeError("peer rejected connection")
 
-        # 4. Paired-key dance. We hold no Google account certificates, so
-        # send random signed data and report UNABLE, like NearDrop does.
-        # The phone then falls back to PIN-based verification.
-        theirs = await self._recv_sharing_frame()
-        if theirs.v1.type != wf.V1Frame.PAIRED_KEY_ENCRYPTION:
-            raise HandshakeError("expected PAIRED_KEY_ENCRYPTION")
-        pke = wf.Frame()
-        pke.version = wf.Frame.V1
-        pke.v1.type = wf.V1Frame.PAIRED_KEY_ENCRYPTION
-        pke.v1.paired_key_encryption.signed_data = os.urandom(72)
-        pke.v1.paired_key_encryption.secret_id_hash = os.urandom(6)
-        await self._send_sharing_frame(pke)
-
-        their_result = await self._recv_sharing_frame()
-        if their_result.v1.type != wf.V1Frame.PAIRED_KEY_RESULT:
-            raise HandshakeError("expected PAIRED_KEY_RESULT")
-        pkr = wf.Frame()
-        pkr.version = wf.Frame.V1
-        pkr.v1.type = wf.V1Frame.PAIRED_KEY_RESULT
-        pkr.v1.paired_key_result.status = wf.PairedKeyResultFrame.UNABLE
-        await self._send_sharing_frame(pkr)
+        # 4. Paired keys: nothing for phones, proof for trusted devices.
+        hello = await self._paired_key_step(RECEIVER, SENDER)
+        self._pairing = hello is not None and hello.pair
 
     async def _sharing_phase(self) -> None:
         try:
@@ -579,6 +714,9 @@ class InboundConnection(_ConnectionBase):
             text_preview=(clean_text(texts[0].text_title, MAX_PREVIEW_CHARS)
                           if texts else None) or None,
             host=self.host,
+            trusted=self.trusted,
+            unproven_name=(self.trust is not None and self.trusted is None and
+                           self.trust.claimed_by(self.peer_name) is not None),
         )
 
         # A hostile peer can declare any total size it likes (there is no
@@ -605,13 +743,16 @@ class InboundConnection(_ConnectionBase):
                        request.total_size)
             accepted = False
         else:
+            # (A trusted device never gets here as a question: the service
+            # answers for the person, see NearShareService._guard_request.)
             # The sender's phone shows a spinner while we decide; give the
             # human 60s before declining, so the peer isn't left hanging
             # forever if the dialog goes unnoticed.
             accepted = False
             if self.events.on_transfer_request:
                 try:
-                    accepted = await self._ask_user(request)
+                    accepted = await self._ask_user(
+                        self.events.on_transfer_request(request))
                 except asyncio.TimeoutError as exc:
                     # Still answer with a proper REJECT below, but let the
                     # UI know so it can take its dialog down.
@@ -636,46 +777,6 @@ class InboundConnection(_ConnectionBase):
             from . import names
             names.remember(self.host, self.peer_name)
         await self._receive_payloads(request, text_ids=text_ids)
-
-    async def _ask_user(self, request: TransferRequest) -> bool:
-        """Wait for the human's answer, the sender hanging up, or 60s.
-
-        Without watching the socket, a sender who gave up left the accept
-        dialog on screen until the timeout, and an Accept pressed in the
-        meantime went nowhere. Both early exits raise, so on_error tells
-        the UI to take the dialog down.
-        """
-        decision = asyncio.ensure_future(
-            self.events.on_transfer_request(request))
-        gone = asyncio.ensure_future(self._sender_gone())
-        try:
-            done, _ = await asyncio.wait(
-                {decision, gone}, timeout=ANSWER_TIMEOUT,
-                return_when=asyncio.FIRST_COMPLETED)
-            if decision in done:
-                return bool(decision.result())
-            if gone in done:
-                raise ConnectionResetError("the sender cancelled")
-            raise asyncio.TimeoutError(
-                f"no answer within {ANSWER_TIMEOUT:.0f} seconds")
-        finally:
-            for task in (decision, gone):
-                task.cancel()
-            await asyncio.gather(decision, gone, return_exceptions=True)
-
-    async def _sender_gone(self) -> None:
-        """Return once the peer has closed its end of the connection.
-
-        Deliberately does not read: a read cancelled between a frame's
-        length and its body would desynchronise the stream for the
-        payloads that follow an Accept. The reader's end-of-file flag is
-        set by the transport whether or not anything is reading.
-        (StreamReader.at_eof() is no use here: it also needs the buffer
-        to be empty, and the peer's goodbye frame is sitting in it.)
-        """
-        while not (getattr(self.reader, "_eof", False)
-                   or self.reader.exception() is not None):
-            await asyncio.sleep(0.25)
 
     def _open_dest(self, offer: FileOffer) -> None:
         self.download_dir.mkdir(parents=True, exist_ok=True)
@@ -837,7 +938,8 @@ class OutboundConnection(_ConnectionBase):
     def __init__(self, host: str, port: int, events: Events,
                  device_name: str, files: list[Path],
                  endpoint_id: str | None = None,
-                 peer_name: str | None = None) -> None:
+                 peer_name: str | None = None,
+                 trust: TrustStore | None = None, pair: bool = False) -> None:
         # reader/writer attached in run() after connecting
         self.host = host
         self.port = port
@@ -845,6 +947,8 @@ class OutboundConnection(_ConnectionBase):
         self.files = [Path(f) for f in files]
         self.endpoint_id = endpoint_id or random_endpoint_id()
         self._events = events
+        self._trust = trust
+        self._pairing = pair  # exchange keys instead of sending files
         self._peer_name = peer_name  # from mDNS discovery, if known
         self.peer_name = peer_name or "Unknown device"
         self._all_written = False
@@ -861,13 +965,17 @@ class OutboundConnection(_ConnectionBase):
             if self._events.on_error:
                 self._events.on_error(self.peer_name, describe_error(exc))
             raise
-        super().__init__(reader, writer, self._events)
+        super().__init__(reader, writer, self._events, self._trust)
         if self._peer_name:
             self.peer_name = self._peer_name
         keep_alive_task: asyncio.Task | None = None
         try:
             await asyncio.wait_for(self._handshake(), HANDSHAKE_TIMEOUT)
             keep_alive_task = asyncio.create_task(self._send_keep_alives())
+            if self._pairing:
+                await self._pair(SENDER, RECEIVER)
+                return
+            await self._check_identity()
             await self._share()
             if self.events.on_complete:
                 self.events.on_complete(self.peer_name, self.files)
@@ -905,8 +1013,7 @@ class OutboundConnection(_ConnectionBase):
         await self.writer.drain()
         self.cipher = D2DCipher(keys)
         self.pin = keys.pin
-        if self.events.on_pin:
-            self.events.on_pin(self.peer_name, self.pin)
+        self._auth_string = keys.auth_string
 
         resp = ow.OfflineFrame()
         resp.version = ow.OfflineFrame.V1
@@ -923,24 +1030,28 @@ class OutboundConnection(_ConnectionBase):
                 ow.ConnectionResponseFrame.ACCEPT):
             raise HandshakeError("peer rejected connection")
 
-        pke = wf.Frame()
-        pke.version = wf.Frame.V1
-        pke.v1.type = wf.V1Frame.PAIRED_KEY_ENCRYPTION
-        pke.v1.paired_key_encryption.signed_data = os.urandom(72)
-        pke.v1.paired_key_encryption.secret_id_hash = os.urandom(6)
-        await self._send_sharing_frame(pke)
-        theirs = await self._recv_sharing_frame()
-        if theirs.v1.type != wf.V1Frame.PAIRED_KEY_ENCRYPTION:
-            raise HandshakeError("expected PAIRED_KEY_ENCRYPTION")
+        hello = await self._paired_key_step(SENDER, RECEIVER, self._pairing)
+        if self._pairing and hello is None:
+            raise HandshakeError(
+                "only another computer with NearShare 1.2 or later can be "
+                "trusted")
 
-        pkr = wf.Frame()
-        pkr.version = wf.Frame.V1
-        pkr.v1.type = wf.V1Frame.PAIRED_KEY_RESULT
-        pkr.v1.paired_key_result.status = wf.PairedKeyResultFrame.UNABLE
-        await self._send_sharing_frame(pkr)
-        their_result = await self._recv_sharing_frame()
-        if their_result.v1.type != wf.V1Frame.PAIRED_KEY_RESULT:
-            raise HandshakeError("expected PAIRED_KEY_RESULT")
+    async def _check_identity(self) -> None:
+        """Before anything about the files is said: is this who the person
+        thinks it is?"""
+        if self.trusted is not None:
+            if self.events.on_trusted:
+                self.events.on_trusted(self.peer_name, self.trusted)
+        elif (self.trust is not None
+              and self.trust.claimed_by(self.peer_name) is not None):
+            ask = self.events.on_unproven
+            if ask is None or not await self._ask_user(
+                    ask(self.peer_name, self.pin)):
+                raise HandshakeError(
+                    "this device has the name of one you trust, but did not "
+                    "prove to be it; nothing was sent")
+        if self.events.on_pin:
+            self.events.on_pin(self.peer_name, self.pin)
 
     async def _share(self) -> None:
         intro = wf.Frame()

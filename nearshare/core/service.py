@@ -33,9 +33,10 @@ from typing import Callable
 
 from .ble import BleAdvertiser, BleScanner, BleUnavailable
 from .connection import (Events, InboundConnection, OutboundConnection,
-                         TransferRequest, describe_error,
+                         describe_error,
                          random_endpoint_id)
 from .mdns import Advertiser, Browser, Peer, _local_addresses
+from .trust import TrustStore
 
 log = logging.getLogger("nearshare.service")
 
@@ -109,6 +110,7 @@ class NearShareService:
         self.device_name = device_name or default_device_name()
         self.download_dir = download_dir or Path.home() / "Downloads"
         self.events = events or Events()
+        self.trust = TrustStore()
         self.endpoint_id = random_endpoint_id()
         self.port: int | None = None
         self._server: asyncio.Server | None = None
@@ -361,9 +363,11 @@ class NearShareService:
             events = self._events(session)
             guarded = dataclasses.replace(
                 events, on_transfer_request=self._guard_request(
-                    events.on_transfer_request))
+                    events.on_transfer_request, events.on_auto_accept),
+                on_pair_request=self._guard_request(events.on_pair_request))
             conn = InboundConnection(reader, writer, guarded,
-                                     self.device_name, self.download_dir)
+                                     self.device_name, self.download_dir,
+                                     self.trust)
             await self._run_tracked(conn, "receive", session)
         except asyncio.CancelledError:
             if not conn._closed:
@@ -375,17 +379,23 @@ class NearShareService:
             if not self._inbound_hosts[host]:
                 del self._inbound_hosts[host]
 
-    def _guard_request(self, ask):
+    def _guard_request(self, ask, auto_accept=None):
         """Decide whether the person is asked at all.
 
         A request raises a window and a notification, so a device that
         sends one after another could make the computer unusable, or wear
-        someone down until they press Accept.
+        someone down until they press Accept. A trusted device that proved
+        itself in this session is accepted without a question; everything
+        else about its transfer is checked like anybody's.
         """
         if ask is None:
             return None
 
-        async def guarded(request: TransferRequest) -> bool:
+        async def guarded(request) -> bool:
+            if getattr(request, "trusted", None) is not None:
+                if auto_accept is not None:
+                    auto_accept(request)
+                return True
             host = request.host
             count, last = self._refusals.get(host, (0, 0.0))
             if time.monotonic() - last > REFUSAL_WINDOW:
@@ -431,8 +441,18 @@ class NearShareService:
             events = self._events(session)
         conn = OutboundConnection(peer.host, peer.port, events,
                                   self.device_name, files,
-                                  peer_name=peer.device_name)
+                                  peer_name=peer.device_name,
+                                  trust=self.trust)
         await self._run_tracked(conn, "send", session)
+
+    async def pair(self, peer: Peer, session: str) -> None:
+        """Ask another NearShare to trust each other from now on. The
+        session's on_pair_request and on_paired say how it goes."""
+        conn = OutboundConnection(peer.host, peer.port, self._events(session),
+                                  self.device_name, [],
+                                  peer_name=peer.device_name,
+                                  trust=self.trust, pair=True)
+        await self._run_tracked(conn, "pair", session)
 
     async def _run_tracked(self, conn, direction: str, session: str) -> None:
         """Run a connection as a task that can be found and cancelled."""

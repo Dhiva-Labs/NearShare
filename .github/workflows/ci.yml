@@ -146,7 +146,7 @@ jobs:
           test "$(dpkg-deb -f "$deb" Architecture)" = all
           dpkg-deb -c "$deb" | grep -E ' \./usr/bin/nearshare$'
           # pre-generated protobuf bindings must be inside the package
-          test "$(dpkg-deb -c "$deb" | grep -c '_pb2\.py$')" -eq 7
+          test "$(dpkg-deb -c "$deb" | grep -c '_pb2\.py$')" -eq 8
           # An entry that lists types becomes what opens them.
           dpkg-deb -x "$deb" "$RUNNER_TEMP/unpacked"
           if grep -r '^MimeType' "$RUNNER_TEMP/unpacked/usr/share/applications"; then exit 1; fi

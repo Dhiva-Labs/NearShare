@@ -145,8 +145,8 @@ for series in "${SERIES[@]}"; do
     if grep -E '(^|/)(\.git|\.venv|__pycache__)(/|$)' <<<"$listing"; then
         echo "the source tarball contains files that must not ship" >&2; exit 1
     fi
-    [ "$(grep -c '_pb2\.py$' <<<"$listing")" -eq 7 ] || {
-        echo "expected 7 generated protobuf modules in the tarball" >&2; exit 1; }
+    [ "$(grep -c '_pb2\.py$' <<<"$listing")" -eq 8 ] || {
+        echo "expected 8 generated protobuf modules in the tarball" >&2; exit 1; }
 
     if [ "$dry_run" = 1 ]; then
         echo "    dry run: built $changes"

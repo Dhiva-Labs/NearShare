@@ -1,0 +1,43 @@
+// NearShare's own addition to the sharing protocol: trusted devices.
+// Not part of Quick Share. See nearshare/core/trust.py for how it is used
+// and why it is safe to ignore.
+
+syntax = "proto2";
+
+package nearshare.trust;
+
+// The same nesting and field numbers as sharing.nearby.Frame, with nothing
+// but the one added field. Whoever does not know it skips it, as protobuf
+// prescribes.
+message Frame {
+  optional V1Frame v1 = 2;
+}
+
+message V1Frame {
+  optional PairedKeyEncryptionFrame paired_key_encryption = 4;
+}
+
+message PairedKeyEncryptionFrame {
+  optional Hello nearshare = 73911;
+}
+
+message Hello {
+  // 1. Its presence says "this is a NearShare that knows trusted devices".
+  optional uint32 version = 1;
+
+  // This connection is for pairing and carries no files.
+  optional bool pair = 2;
+
+  // Proof of the sender's long-term key, for devices that already know it.
+  // The hint depends on the session, so that it means nothing to others.
+  optional bytes key_hint = 3;
+  optional bytes signature = 4;
+}
+
+// Exchanged once while pairing, after the person on this side has compared
+// the PIN.
+message PairingAnswer {
+  optional bool agreed = 1;
+  optional bytes public_key = 2;
+  optional bytes signature = 3;
+}
