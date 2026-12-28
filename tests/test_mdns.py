@@ -318,16 +318,21 @@ def test_local_ipv4s_falls_back_on_bad_output() -> None:
 
 
 def test_local_addresses_fallback_to_loopback() -> None:
-    real_socket = mdns.socket.socket
+    real_socket, real_lan = mdns.socket.socket, mdns._lan_ipv4s
 
     def boom(*a, **k):
         raise OSError("offline")
     mdns.socket.socket = boom
+    mdns._lan_ipv4s = lambda: []
     try:
         assert mdns._local_addresses() == [b"\x7f\x00\x00\x01"]
+        # A network without a default route, like Direct mode's hotspot.
+        mdns._lan_ipv4s = lambda: ["10.42.0.1"]
+        assert mdns._local_addresses() == [b"\x0a\x2a\x00\x01"]
     finally:
-        mdns.socket.socket = real_socket
-    print("_local_addresses: offline machine advertises 127.0.0.1")
+        mdns.socket.socket, mdns._lan_ipv4s = real_socket, real_lan
+    print("_local_addresses: offline machine advertises 127.0.0.1, "
+          "a hotspot its own address")
 
 
 # -------------------------------------------------------------- browser
@@ -587,14 +592,62 @@ def test_resolve_after_stop_does_not_raise() -> None:
 
 # ----------------------------------------------------------------- main
 
-def _xfail(fn, reason: str) -> bool:
-    """Run fn, which must fail; returns True when it failed as expected."""
+def test_local_addresses_ignore_a_vpn() -> None:
+    real_socket, real_lan = mdns.socket.socket, mdns._lan_ipv4s
+
+    class FakeSock:
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def connect(self, addr): pass
+        def getsockname(self): return ("10.8.0.2", 5555)
+
+    mdns.socket.socket = lambda *a, **k: FakeSock()
     try:
-        fn()
-    except Exception as exc:
-        print(f"XFAIL {fn.__name__}: {reason} ({type(exc).__name__}: {exc})")
-        return True
-    raise AssertionError(f"{fn.__name__} unexpectedly passed; remove its XFAIL")
+        mdns._lan_ipv4s = lambda: ["192.168.1.9"]
+        assert mdns._local_addresses() == [bytes([192, 168, 1, 9])]
+        mdns._lan_ipv4s = lambda: ["192.168.1.9", "10.8.0.2"]
+        assert mdns._local_addresses() == [bytes([10, 8, 0, 2])]
+        mdns._lan_ipv4s = lambda: []
+        assert mdns._local_addresses() == [bytes([10, 8, 0, 2])]
+    finally:
+        mdns.socket.socket, mdns._lan_ipv4s = real_socket, real_lan
+    print("_local_addresses: a tunnel's address is not advertised")
+
+
+def test_browser_caps_the_number_of_peers() -> None:
+    async def go():
+        with patched():
+            isolate_names_cache()
+            b, _ = fresh_browser()
+            for i in range(mdns.MAX_PEERS + 40):
+                name = full_name(f"{i:04d}")
+                FakeInfo.records[name] = {}
+                await b._resolve(name)
+            assert len(b.peers) == mdns.MAX_PEERS, len(b.peers)
+            known = next(iter(b.peers))      # known devices still update
+            FakeInfo.records[known] = {"port": 4321}
+            await b._resolve(known)
+            assert b.peers[known].port == 4321
+    run(go())
+    print(f"browser: made-up announcements stop at {mdns.MAX_PEERS} devices")
+
+
+def test_browser_restart_asks_again() -> None:
+    async def go():
+        with patched():
+            isolate_names_cache()
+            b, changes = fresh_browser()
+            await b.start()
+            name = full_name("AGIN")
+            FakeInfo.records[name] = {}
+            await b._resolve(name)
+            await b.restart()
+            assert b.active and b.peers == {} and changes[-1] == {}
+            assert len(FakeAsyncZeroconf.instances) == 2
+            assert FakeAsyncZeroconf.instances[0].closed
+            await b.stop()
+    run(go())
+    print("browser: restart forgets old devices and browses again")
 
 
 def main() -> int:
@@ -619,16 +672,12 @@ def main() -> int:
     test_browser_remove_and_reresolve()
     test_browser_start_stop_lifecycle()
     test_browser_listener_dispatches_to_loop()
-    xfails = [
-        (test_advertiser_stop_closes_zeroconf_even_if_unregister_fails,
-         "Advertiser.stop skips async_close() when unregister raises"),
-        (test_advertiser_long_multibyte_name_roundtrips,
-         "build_endpoint_info cuts the name mid-character at 255 bytes"),
-        (test_resolve_after_stop_does_not_raise,
-         "Browser._resolve dereferences _aiozc after stop()"),
-    ]
-    for fn, reason in xfails:
-        _xfail(fn, reason)
+    test_advertiser_stop_closes_zeroconf_even_if_unregister_fails()
+    test_advertiser_long_multibyte_name_roundtrips()
+    test_resolve_after_stop_does_not_raise()
+    test_local_addresses_ignore_a_vpn()
+    test_browser_caps_the_number_of_peers()
+    test_browser_restart_asks_again()
     print("\nMDNS TESTS PASSED")
     return 0
 

@@ -23,19 +23,23 @@ import asyncio
 import base64
 import logging
 import socket
+import time
 from dataclasses import dataclass
 from typing import Callable
 
 from zeroconf import IPVersion, ServiceInfo, ServiceListener, Zeroconf
 from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
-from .connection import build_endpoint_info, parse_endpoint_info
+from .connection import build_endpoint_info, clean_text, parse_endpoint_info
 
 log = logging.getLogger("nearshare.mdns")
 
 SERVICE_TYPE = "_FC9F5ED42C8A._tcp.local."
 PCP_P2P_CLUSTER = 0x23
 SERVICE_ID_HASH = bytes([0xFC, 0x9F, 0x5E])
+MAX_PEERS = 64
+MAX_RESOLVING = 32
+OWN_ADDRESS_TTL = 10.0  # seconds
 
 
 def _b64(data: bytes) -> str:
@@ -85,19 +89,28 @@ class Advertiser:
             server=f"{socket.gethostname()}-nearshare.local.",
             addresses=_local_addresses(),
         )
-        self._aiozc = AsyncZeroconf(ip_version=IPVersion.V4Only)
-        await self._aiozc.async_register_service(self._info)
+        aiozc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+        self._aiozc = aiozc
+        try:
+            await aiozc.async_register_service(self._info)
+        except BaseException:
+            # Not advertised, so do not claim to be visible.
+            self._aiozc = None
+            self._info = None
+            await aiozc.async_close()
+            raise
         log.info("advertising as %r on port %d", self.device_name, self.port)
 
     async def stop(self) -> None:
         if self._aiozc is None:
             return
+        aiozc, info = self._aiozc, self._info
+        self._aiozc = None
+        self._info = None
         try:
-            await self._aiozc.async_unregister_service(self._info)
-            await self._aiozc.async_close()
+            await aiozc.async_unregister_service(info)
         finally:
-            self._aiozc = None
-            self._info = None
+            await aiozc.async_close()
 
     @property
     def active(self) -> bool:
@@ -132,19 +145,51 @@ def _local_ipv4s() -> set[str]:
 _DEVICE_TYPE_LABEL = {1: "Phone", 2: "Tablet", 3: "Computer"}
 
 
+# Interfaces no phone is on the other side of: containers, virtual machines
+# and tunnels.
+_VIRTUAL_INTERFACES = ("lo", "docker", "br-", "virbr", "veth", "vnet", "lxc",
+                       "lxd", "incus", "podman", "cni", "flannel", "waydroid",
+                       "vboxnet", "vmnet", "tun", "tap", "wg", "ppp",
+                       "tailscale", "zt", "nordlynx", "proton", "ipv6leak")
+
+
+def _lan_ipv4s() -> list[str]:
+    """IPv4 addresses of the interfaces a nearby device can be reached on."""
+    found = []
+    try:
+        import ifaddr  # comes with zeroconf, which uses it for the same
+        for adapter in ifaddr.get_adapters():
+            if adapter.nice_name.startswith(_VIRTUAL_INTERFACES):
+                continue
+            found += [ip.ip for ip in adapter.ips
+                      if isinstance(ip.ip, str)
+                      and not ip.ip.startswith(("127.", "169.254."))]
+    except Exception as exc:
+        log.debug("cannot list network interfaces: %s", exc)
+    return found
+
+
 def _local_addresses() -> list[bytes]:
-    """Best-effort list of non-loopback IPv4 addresses."""
-    addrs: list[bytes] = []
+    """The addresses to advertise.
+
+    Normally the one the default route uses. That is the wrong one with a
+    VPN up, and there is none at all on a network without internet access,
+    such as the hotspot Direct mode creates.
+    """
+    default = None
     try:
         # UDP connect trick: no packets sent, just picks the default route.
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
-            addrs.append(socket.inet_aton(s.getsockname()[0]))
+            default = s.getsockname()[0]
     except OSError:
         pass
-    if not addrs:
-        addrs.append(socket.inet_aton("127.0.0.1"))
-    return addrs
+    lan = _lan_ipv4s()
+    if default and (default in lan or not lan):
+        chosen = [default]
+    else:
+        chosen = lan or ["127.0.0.1"]
+    return [socket.inet_aton(address) for address in chosen]
 
 
 class Browser:
@@ -158,10 +203,18 @@ class Browser:
         self._aiozc: AsyncZeroconf | None = None
         self._browser: AsyncServiceBrowser | None = None
         self._own_instances: set[str] = set()
+        self._own_addresses: set[str] = set()
+        self._own_addresses_at = float("-inf")
+        self._own_addresses_lock = asyncio.Lock()
+        self._resolving = 0
 
     def ignore_instance(self, endpoint_id: str) -> None:
         """Don't list ourselves."""
         self._own_instances.add(encode_instance_name(endpoint_id))
+
+    @property
+    def active(self) -> bool:
+        return self._aiozc is not None
 
     async def start(self) -> None:
         if self._aiozc is not None:
@@ -186,20 +239,53 @@ class Browser:
     async def stop(self) -> None:
         if self._aiozc is None:
             return
+        aiozc, browser = self._aiozc, self._browser
+        self._aiozc = None
+        self._browser = None
+        self.peers.clear()
         try:
-            await self._browser.async_cancel()
-            await self._aiozc.async_close()
+            if browser is not None:
+                await browser.async_cancel()
         finally:
-            self._aiozc = None
-            self._browser = None
-            self.peers.clear()
+            await aiozc.async_close()
+
+    async def restart(self) -> None:
+        """Forget what was found and ask the network again."""
+        had_peers = bool(self.peers)
+        await self.stop()
+        await self.start()
+        if had_peers:
+            self.on_change({})
+
+    async def _is_own_address(self, address: str) -> bool:
+        # `ip` runs in another thread, and not once per announcement:
+        # anyone on the network can announce as often as they like.
+        async with self._own_addresses_lock:
+            if time.monotonic() - self._own_addresses_at > OWN_ADDRESS_TTL:
+                self._own_addresses = await asyncio.to_thread(_local_ipv4s)
+                self._own_addresses_at = time.monotonic()
+        return address in self._own_addresses
 
     async def _resolve(self, name: str) -> None:
+        # Both limits are far above any real room full of devices; they
+        # keep a flood of made-up announcements from filling the memory
+        # and the window.
+        if (self._resolving >= MAX_RESOLVING
+                or (name not in self.peers and len(self.peers) >= MAX_PEERS)):
+            return
+        self._resolving += 1
+        try:
+            await self._resolve_one(name)
+        finally:
+            self._resolving -= 1
+
+    async def _resolve_one(self, name: str) -> None:
         instance = name.removesuffix("." + SERVICE_TYPE)
-        if instance in self._own_instances:
+        aiozc = self._aiozc
+        if instance in self._own_instances or aiozc is None:
             return
         info = AsyncServiceInfo(SERVICE_TYPE, name)
-        if not await info.async_request(self._aiozc.zeroconf, 3000):
+        if not await info.async_request(aiozc.zeroconf, 3000):
             return
         addresses = info.parsed_addresses(IPVersion.V4Only)
         if not addresses:
@@ -207,13 +293,15 @@ class Browser:
         # Advertisements from THIS machine (the GUI app, the picker, a
         # CLI ephemeral service — each has its own endpoint id, so the
         # id-based ignore list alone can't catch siblings): drop them.
-        if not self.include_self and addresses[0] in _local_ipv4s():
+        if not self.include_self and await self._is_own_address(addresses[0]):
             return
+        if self._aiozc is not aiozc:
+            return  # stopped or restarted while this was being looked up
         endpoint_id = "????"
         try:
             raw = _unb64(instance)
             if len(raw) >= 5:
-                endpoint_id = raw[1:5].decode("ascii", "replace")
+                endpoint_id = clean_text(raw[1:5].decode("ascii", "replace"), 4)
         except (ValueError, UnicodeDecodeError):
             pass
         device_name, device_type = "Unknown device", 0

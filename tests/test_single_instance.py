@@ -40,6 +40,10 @@ async def main() -> int:
         print("FAIL: second instance started alongside the first")
         return 1
 
+    # Cleaning up after the refusal must not take the first one's socket.
+    await second.stop()
+    assert second.port is None, "listened before noticing the first instance"
+
     # The first instance must be untouched and still serving.
     sock = control_socket_path()
     assert sock.exists(), "first instance's socket was removed"

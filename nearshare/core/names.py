@@ -20,6 +20,8 @@ from pathlib import Path
 
 log = logging.getLogger("nearshare.names")
 
+MAX_LEARNED = 200
+
 _lock = threading.Lock()
 _cache: dict[str, str] | None = None
 
@@ -34,15 +36,20 @@ def _load() -> dict[str, str]:
     global _cache
     if _cache is None:
         try:
-            _cache = json.loads(_path().read_text())
+            loaded = json.loads(_path().read_text())
         except (OSError, ValueError):
-            _cache = {}
+            loaded = {}
+        # Keep only what this module writes; a damaged file must not stop
+        # discovery from working.
+        _cache = {ip: entry for ip, entry in loaded.items()
+                  if isinstance(_entry_name(entry), str)
+                  } if isinstance(loaded, dict) else {}
     return _cache
 
 
 def _entry_name(entry) -> str:
     """Entries are either a bare string (learned) or {name, manual}."""
-    return entry["name"] if isinstance(entry, dict) else entry
+    return entry.get("name") if isinstance(entry, dict) else entry
 
 
 def lookup(ip: str) -> str | None:
@@ -60,7 +67,9 @@ def _save(cache: dict) -> None:
     try:
         path = _path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(cache, indent=1))
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(cache, indent=1))
+        os.replace(tmp, path)
     except OSError as exc:
         log.warning("could not persist device names: %s", exc)
 
@@ -84,7 +93,11 @@ def remember(ip: str, name: str, manual: bool = False) -> None:
                 bool(isinstance(existing, dict) and
                      existing.get("manual")) == manual:
             return
+        cache.pop(ip, None)  # re-insert last: the oldest are dropped first
         cache[ip] = {"name": name, "manual": True} if manual else name
+        for old in [k for k, e in cache.items()
+                    if not isinstance(e, dict)][:-MAX_LEARNED]:
+            del cache[old]
         _save(cache)
         log.info("%s device name %r for %s",
                  "set" if manual else "learned", name, ip)
