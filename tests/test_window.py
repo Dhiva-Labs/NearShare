@@ -170,6 +170,7 @@ def test_text(app, outside: Outside) -> None:
     wait_for(lambda: window.get_visible_dialog() is not None)
     dialog = window.get_visible_dialog()
     assert dialog.has_response("copy") and dialog.has_response("open")
+    pump(0.3)  # libadwaita 1.5 cannot close what is just opening
     dialog.force_close()
     wait_for(lambda: window.get_visible_dialog() is None)
     print("text: shown, NUL and all, with Copy and Open Link")

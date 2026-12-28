@@ -298,6 +298,18 @@ def _show_in_files(paths: list[Path]) -> None:
         _open_folder(paths[0].parent)
 
 
+def _take_down(dialog: Adw.AlertDialog) -> None:
+    """Close a dialog that has been answered elsewhere."""
+    def again() -> bool:
+        if dialog.get_mapped():
+            dialog.force_close()
+        return False
+
+    dialog.force_close()
+    # libadwaita 1.5 ignores that while the dialog is only just opening.
+    GLib.timeout_add(100, again)
+
+
 def _open_folder(folder: Path) -> None:
     if not folder.is_dir():
         return
@@ -1122,7 +1134,7 @@ class NearShareWindow(Adw.ApplicationWindow):
         entry = self._requests.get(session)
         if entry is not None:
             self._finish_request(session, False)
-            entry[2].force_close()
+            _take_down(entry[2])
             self.toast(f"{device}: {message}")
         row = self._active.get(session)
         if row is not None:
@@ -1249,7 +1261,7 @@ class NearShareWindow(Adw.ApplicationWindow):
         if entry is None:
             return
         self._finish_request(session, accepted)
-        entry[2].force_close()
+        _take_down(entry[2])
 
     def _notify_incoming(self, session: str, request: TransferRequest) -> None:
         """Desktop notification so the request can be seen and answered

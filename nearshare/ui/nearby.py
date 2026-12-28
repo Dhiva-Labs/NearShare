@@ -137,7 +137,7 @@ def _with_alpha(color: Gdk.RGBA, alpha: float) -> Gdk.RGBA:
     return out
 
 
-class Badge(Gtk.Widget):
+class Badge(Gtk.Box):
     """The shape that stands for a device, with its progress around it."""
 
     __gtype_name__ = "NearShareBadge"
@@ -145,16 +145,16 @@ class Badge(Gtk.Widget):
     def __init__(self, name: str, device_type: int,
                  size: int = BADGE_SIZE) -> None:
         super().__init__(css_classes=["badge"], halign=Gtk.Align.CENTER,
+                         hexpand=False,  # or the image's would count
                          valign=Gtk.Align.CENTER,
                          accessible_role=Gtk.AccessibleRole.PRESENTATION)
-        self.set_layout_manager(Gtk.BinLayout())
         self._size = size
         self._lobes = 0
         self._progress: float | None = None
         self._image = Gtk.Image(pixel_size=round(size * 0.42),
-                                halign=Gtk.Align.CENTER,
+                                halign=Gtk.Align.CENTER, hexpand=True,
                                 valign=Gtk.Align.CENTER)
-        self._image.set_parent(self)
+        self.append(self._image)
         self.set_size_request(size + 12, size + 12)
         self.set_device(name, device_type)
 
@@ -194,25 +194,20 @@ class Badge(Gtk.Widget):
                              Gsk.FillRule.WINDING, color)
         self.snapshot_child(self._image, snapshot)
 
-    def do_dispose(self) -> None:
-        if self._image is not None and self._image.get_parent() is self:
-            self._image.unparent()
-        Gtk.Widget.do_dispose(self)
 
-
-class PaperStack(Gtk.Widget):
+class PaperStack(Gtk.Box):
     """The chosen files: up to three sheets, the first one's type on top."""
 
     __gtype_name__ = "NearSharePaperStack"
 
     def __init__(self, names: list[str] | None = None) -> None:
         super().__init__(css_classes=["paper"], valign=Gtk.Align.CENTER,
+                         hexpand=False,
                          accessible_role=Gtk.AccessibleRole.PRESENTATION)
-        self.set_layout_manager(Gtk.BinLayout())
         self._count = 0
         self._image = Gtk.Image(pixel_size=16, halign=Gtk.Align.CENTER,
-                                valign=Gtk.Align.CENTER)
-        self._image.set_parent(self)
+                                hexpand=True, valign=Gtk.Align.CENTER)
+        self.append(self._image)
         self.set_size_request(44, 48)
         self.set_names(names or [])
 
@@ -239,11 +234,6 @@ class PaperStack(Gtk.Widget):
                                    _with_alpha(ink, 0.6))
             snapshot.restore()
         self.snapshot_child(self._image, snapshot)
-
-    def do_dispose(self) -> None:
-        if self._image is not None and self._image.get_parent() is self:
-            self._image.unparent()
-        Gtk.Widget.do_dispose(self)
 
 
 class PinDisplay(Gtk.Box):
@@ -282,6 +272,10 @@ class DeviceButton(Gtk.Button):
             wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=2,
             ellipsize=Pango.EllipsizeMode.END, justify=Gtk.Justification.CENTER,
             width_chars=1, max_width_chars=13, css_classes=["caption-heading"])
+        # No made-up hyphens: "frame-work" would be another name.
+        attributes = Pango.AttrList()
+        attributes.insert(Pango.attr_insert_hyphens_new(False))
+        self._name.set_attributes(attributes)
         self._detail = Gtk.Label(
             ellipsize=Pango.EllipsizeMode.END, max_width_chars=14,
             css_classes=["caption", "dim-label"])
@@ -425,19 +419,22 @@ def announce(widget: Gtk.Widget, message: str) -> None:
         widget.announce(message, Gtk.AccessibleAnnouncementPriority.MEDIUM)
 
 
-class NearbyField(Gtk.Widget):
+class NearbyField(Gtk.Box):
     """The devices in curved rows, the rings, and the tray at the front."""
 
     __gtype_name__ = "NearShareNearbyField"
 
     TILE = 116          # width of a device
-    ROW = 128           # height of a row of devices
+    ROW = 128           # height of a row of devices, at least
     CURVE = 26          # how much lower the ends of a row are
     GAP = 18            # between the last row and the tray
 
     def __init__(self, tray: Tray) -> None:
         super().__init__(css_classes=["nearby"], hexpand=True,
                          accessible_role=Gtk.AccessibleRole.GROUP)
+        # A box only for its care of the children: with its layout manager
+        # gone, GTK asks do_measure and do_size_allocate below.
+        self.set_layout_manager(None)
         self.set_overflow(Gtk.Overflow.HIDDEN)
         label_widget(self, "Nearby devices")
         self._devices: list[DeviceButton] = []
@@ -510,9 +507,15 @@ class NearbyField(Gtk.Widget):
         natural = max(natural, minimum)
         return natural, widget.measure(Gtk.Orientation.VERTICAL, natural)[1]
 
+    def _row_height(self) -> int:
+        """Two-line names and large fonts need more than the usual."""
+        return max(self.ROW, *(4 + d.measure(Gtk.Orientation.VERTICAL,
+                                             self.TILE)[1]
+                               for d in self._devices))
+
     def _upper_height(self, width: int) -> int:
         if self._devices:
-            return len(self._rows(width)) * self.ROW + self.CURVE
+            return len(self._rows(width)) * self._row_height() + self.CURVE
         if self._placeholder is not None:
             return max(150, self._measured(self._placeholder, width)[1] + 16)
         return self.ROW
@@ -557,6 +560,7 @@ class NearbyField(Gtk.Widget):
         if self._placeholder is not None and not self._devices:
             w, h = self._measured(self._placeholder, width)
             self._place(self._placeholder, (width - w) / 2, 8, w, h)
+        row_height = self._row_height() if self._devices else self.ROW
         for r, row in enumerate(self._rows(width)):
             # Never wider than needed: a few devices stay close together.
             step = min(width / len(row), self.TILE * 1.35)
@@ -564,8 +568,8 @@ class NearbyField(Gtk.Widget):
                 x = width / 2 + (i - (len(row) - 1) / 2) * step
                 off = (x - width / 2) / (width / 2)
                 self._place(button, x - self.TILE / 2,
-                            r * self.ROW + self.CURVE * off * off * 1.6,
-                            self.TILE, self.ROW - 4)
+                            r * row_height + self.CURVE * off * off * 1.6,
+                            self.TILE, row_height - 4)
 
     # ------------------------------------------------------------ drawing
 
@@ -590,11 +594,6 @@ class NearbyField(Gtk.Widget):
             if child.get_visible():
                 self.snapshot_child(child, snapshot)
             child = child.get_next_sibling()
-
-    def do_dispose(self) -> None:
-        while (child := self.get_first_child()) is not None:
-            child.unparent()
-        Gtk.Widget.do_dispose(self)
 
 
 class DeviceList:
