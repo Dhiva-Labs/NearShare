@@ -50,10 +50,10 @@ fi
 mkdir -p "$data/config/nearshare" "$data/data" "$received"
 state="$data/config/nearshare/ui-state.json"
 if [[ ! -f "$state" ]]; then
-    "$python" - "$state" "$received" <<'PY'
-import json, os, socket, sys
-json.dump({"device_name": f"{os.environ.get('USER', 'user')}@"
-                          f"{socket.gethostname()} (test)",
+    PYTHONPATH="$here" "$python" - "$state" "$received" <<'PY'
+import json, sys
+from nearshare.core.names import default_name, shorten
+json.dump({"device_name": shorten(default_name(), 25) + " (test)",
            "download_dir": sys.argv[2], "setup_dismissed": True},
           open(sys.argv[1], "w"))
 PY

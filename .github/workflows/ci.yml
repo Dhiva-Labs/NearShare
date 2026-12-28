@@ -202,7 +202,7 @@ jobs:
           cp -r tests "$RUNNER_TEMP/pkgtests/tests"
           cd "$RUNNER_TEMP/pkgtests"
           export PYTHONPATH=/usr/share/nearshare
-          for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer test_trust; do
+          for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer test_trust test_names; do
             echo "::group::tests.$m"
             python3 -m "tests.$m"
             echo "::endgroup::"

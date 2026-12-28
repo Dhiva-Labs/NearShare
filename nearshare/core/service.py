@@ -26,14 +26,14 @@ import itertools
 import json
 import logging
 import os
-import socket
 import time
 from pathlib import Path
 from typing import Callable
 
+from . import names
 from .ble import BleAdvertiser, BleScanner, BleUnavailable
 from .connection import (Events, InboundConnection, OutboundConnection,
-                         describe_error,
+                         announced_name, describe_error,
                          random_endpoint_id)
 from .mdns import Advertiser, Browser, Peer, _local_addresses
 from .trust import TrustStore
@@ -100,7 +100,7 @@ async def _instance_is_alive(path: Path) -> bool:
 
 
 def default_device_name() -> str:
-    return f"{os.environ.get('USER', 'user')}@{socket.gethostname()}"
+    return names.default_name()
 
 
 class NearShareService:
@@ -574,7 +574,7 @@ class NearShareService:
         if cmd == "status":
             recent = (self.last_ble_activity > 0 and
                       time.monotonic() - self.last_ble_activity < 30)
-            return {"visible": self.visible, "device_name": self.device_name,
+            return {"visible": self.visible, "device_name": announced_name(self.device_name),
                     "port": self.port, "peers": len(self.browser.peers),
                     "ble": self.ble_status,
                     "ble_scan": self.ble_scan_status,

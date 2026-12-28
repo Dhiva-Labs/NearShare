@@ -33,6 +33,7 @@ from google.protobuf.message import DecodeError
 
 from ..proto import offline_wire_formats_pb2 as ow
 from ..proto import wire_format_pb2 as wf
+from . import names
 from . import trust as trust_mod
 from .crypto import D2DCipher, HandshakeError, Ukey2Client, Ukey2Server
 from .trust import RECEIVER, SENDER, TrustedDevice, TrustError, TrustStore
@@ -203,10 +204,26 @@ def enough_free_space(download_dir: Path, total_size: int) -> bool:
     return total_size <= max(0, free - DISK_RESERVE)
 
 
+def announced_name(device_name: str) -> str:
+    return names.shorten(device_name) or names.default_name()
+
+
+def announced_filename(name: str) -> str:
+    """A file's name as a phone accepts it. Google's code refuses the whole
+    transfer if a name contains one of these characters, which are all
+    allowed here, or is not valid UTF-8."""
+    name = name.encode("utf-8", "replace").decode("utf-8")
+    return re.sub(r"[:/\\\x00]", "_", name) or "file"
+
+
 def build_endpoint_info(device_name: str, device_type: int = 3) -> bytes:
     """Endpoint info blob: flags byte (device type in bits 1-3), 16 random
-    bytes, then length-prefixed UTF-8 device name. device_type 3 = laptop."""
-    name = _cut_utf8(device_name, 255).encode("utf-8")
+    bytes, then length-prefixed UTF-8 device name. device_type 3 = laptop.
+
+    This is what every announcement and every connection request carries, so
+    the limit on the name is enforced here, whatever is in the settings: a
+    phone drops an endpoint info with a longer or an empty one."""
+    name = announced_name(device_name).encode("utf-8")
     return bytes([device_type << 1]) + os.urandom(16) + bytes([len(name)]) + name
 
 
@@ -304,6 +321,10 @@ class Events:
 
 class _PeerStopped(ConnectionResetError):
     """The other side ended the session on purpose."""
+
+
+class _NoAnswer(ConnectionResetError):
+    """The connection ended before anybody had seen a question."""
 
 
 class _PeerCancelled(_PeerStopped):
@@ -774,7 +795,6 @@ class InboundConnection(_ConnectionBase):
         # the person here has accepted it, so that discovery can label the
         # device even while its advertisements hide the name.
         if self.host:
-            from . import names
             names.remember(self.host, self.peer_name)
         await self._receive_payloads(request, text_ids=text_ids)
 
@@ -970,7 +990,15 @@ class OutboundConnection(_ConnectionBase):
             self.peer_name = self._peer_name
         keep_alive_task: asyncio.Task | None = None
         try:
-            await asyncio.wait_for(self._handshake(), HANDSHAKE_TIMEOUT)
+            try:
+                await asyncio.wait_for(self._handshake(), HANDSHAKE_TIMEOUT)
+            except (ConnectionError, asyncio.IncompleteReadError,
+                    asyncio.TimeoutError) as exc:
+                log.info("no answer: %s: %s", type(exc).__name__, exc)
+                raise _NoAnswer(
+                    "the other device did not answer. On a phone, close its "
+                    "own share screen, open Quick Share to receive, and check "
+                    "that it is on this Wi-Fi") from exc
             keep_alive_task = asyncio.create_task(self._send_keep_alives())
             if self._pairing:
                 await self._pair(SENDER, RECEIVER)
@@ -999,7 +1027,7 @@ class OutboundConnection(_ConnectionBase):
         req.v1.type = ow.V1Frame.CONNECTION_REQUEST
         cr = req.v1.connection_request
         cr.endpoint_id = self.endpoint_id
-        cr.endpoint_name = self.device_name
+        cr.endpoint_name = announced_name(self.device_name)
         cr.endpoint_info = build_endpoint_info(self.device_name)
         cr.mediums.append(ow.ConnectionRequestFrame.WIFI_LAN)
         await self._send_plain(req)
@@ -1063,7 +1091,7 @@ class OutboundConnection(_ConnectionBase):
             size = path.stat().st_size
             payload_ids.append((path, payload_id, size))
             fm = intro.v1.introduction.file_metadata.add()
-            fm.name = path.name
+            fm.name = announced_filename(path.name)
             fm.payload_id = payload_id
             fm.size = size
             mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
@@ -1072,7 +1100,11 @@ class OutboundConnection(_ConnectionBase):
         await self._send_sharing_frame(intro)
 
         # Receiver's human taps accept (they verify our self.pin on screen).
-        resp = await self._recv_sharing_frame()
+        try:
+            resp = await self._recv_sharing_frame()
+        except _PeerStopped:
+            raise _NoAnswer("the other device ended the connection before "
+                            "anybody answered") from None
         if resp.v1.type != wf.V1Frame.RESPONSE:
             raise HandshakeError("expected RESPONSE")
         if (resp.v1.connection_response.status !=
@@ -1174,7 +1206,7 @@ class OutboundConnection(_ConnectionBase):
         pt.payload_header.id = payload_id
         pt.payload_header.type = ow.PayloadTransferFrame.PayloadHeader.FILE
         pt.payload_header.total_size = size
-        pt.payload_header.file_name = name
+        pt.payload_header.file_name = announced_filename(name)
         pt.payload_chunk.offset = offset
         pt.payload_chunk.flags = (
             ow.PayloadTransferFrame.PayloadChunk.LAST_CHUNK if last else 0)

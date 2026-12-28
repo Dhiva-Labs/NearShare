@@ -15,6 +15,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from ..core.names import shorten
+
 log = logging.getLogger("nearshare.ui.prefs")
 
 
@@ -74,7 +76,7 @@ def device_name() -> str | None:
 
 
 def set_device_name(name: str | None) -> None:
-    put("device_name", name.strip() if name and name.strip() else None)
+    put("device_name", shorten(name or "") or None)
 
 
 def download_dir() -> Path | None:

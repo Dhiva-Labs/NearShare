@@ -80,7 +80,7 @@ assert google.protobuf.__file__.startswith("/app/share/nearshare/google/protobuf
 PY
 echo "::endgroup::"
 
-for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer test_trust; do
+for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer test_trust test_names; do
   echo "::group::tests.$m"
   "${run[@]}" --command=sh "$app" -c "cd '$work' && exec python3 -m tests.$m"
   echo "::endgroup::"

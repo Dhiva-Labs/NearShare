@@ -37,6 +37,11 @@ shared one version number since then; the Debian package keeps its own `~noble1`
 - `nearshare send` shows the PIN and waits until the transfer has finished.
 
 ### Fixed
+- Computers with long names did not appear on phones, and could not send to them. Android silently
+  ignores names of more than 32 bytes; the old default, user@host, was often longer. Names are now
+  shortened for others, at whole letters and words, and the default is the computer's own name.
+  Preferences shows the name as a phone will show it.
+- Files with a colon or backslash in the name could not be sent to phones.
 - After joining another Wi-Fi network, or starting before there was one, NearShare could neither be
   found nor find anyone until it was restarted.
 - Direct mode and computers with a VPN advertised an address other devices cannot reach.

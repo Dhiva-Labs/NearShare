@@ -147,8 +147,9 @@ def test_names() -> None:
     (Path(tempfile.mkdtemp()) / long).write_bytes(b"")
     assert len(safe_filename("x." + "y" * 400).encode()) <= 200
 
-    name, _ = parse_endpoint_info(build_endpoint_info(
-        "Mum\u202e\x1b[31m\n phone" + "é" * 200))
+    # Our own announcements are shorter; a stranger's need not be.
+    raw = ("Mum\u202e\x1b[31m\n phone" + "é" * 110).encode()
+    name, _ = parse_endpoint_info(bytes(17) + bytes([len(raw)]) + raw)
     assert name.startswith("Mum[31m phoneé") and len(name) == 80, name
     assert clean_text("a\tb\n\nc", 80) == "a b c"
     print("names: no direction marks, no escapes, limited in bytes")
@@ -482,9 +483,9 @@ async def test_receiver_that_never_answers() -> None:
         try:
             await asyncio.wait_for(conn.run(), 10)
             raise AssertionError("must fail")
-        except (asyncio.TimeoutError, TimeoutError):
+        except ConnectionError:
             pass
-    assert errors == ["the other device stopped responding"], errors
+    assert "did not answer" in errors[0], errors
     server.close()
     # Nothing listening there any more.
     conn, errors = await send(port, [path])

@@ -37,9 +37,11 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from .. import __version__, autostart, cli  # noqa: E402
 from ..core.connection import (Events, PairRequest,  # noqa: E402
-                               TransferRequest, describe_error)
+                               TransferRequest, announced_name,
+                               describe_error)
 from ..core.hotspot import Hotspot, HotspotError  # noqa: E402
 from ..core.mdns import Peer  # noqa: E402
+from ..core.names import MAX_ANNOUNCED_BYTES, shorten  # noqa: E402
 from ..core.service import NearShareService, default_device_name  # noqa: E402
 from ..core.trust import TrustedDevice  # noqa: E402
 from . import prefs  # noqa: E402
@@ -931,7 +933,7 @@ class NearShareWindow(Adw.ApplicationWindow):
             self.visibility_row.set_active(visible)
         finally:
             self._updating_visibility_switch = False
-        name = self.app.service.device_name
+        name = announced_name(self.app.service.device_name)
         self.field.set_visible_to_others(visible)
         if visible:
             subtitle = f"As {name}"
@@ -1613,14 +1615,18 @@ class PreferencesDialog(Adw.PreferencesDialog):
                         "is visible.")
         self.name_row = Adw.EntryRow(title="Device name",
                                      show_apply_button=True)
-        self.name_row.set_text(app.service.device_name)
+        self.name_row.set_text(announced_name(app.service.device_name))
         self.name_row.connect("apply", self._on_name_applied)
+        self.name_row.connect("changed", self._on_name_typed)
         reset = Gtk.Button(icon_name="edit-undo-symbolic",
                            valign=Gtk.Align.CENTER, css_classes=["flat"],
                            tooltip_text="Use the default name")
         reset.connect("clicked", self._on_name_reset)
         self.name_row.add_suffix(reset)
         device.add(self.name_row)
+        self.preview_row = Adw.ActionRow(title="On a phone")
+        device.add(self.preview_row)
+        self._on_name_typed(self.name_row)
         page.add(device)
 
         receiving = Adw.PreferencesGroup(title="Receiving")
@@ -1694,8 +1700,21 @@ class PreferencesDialog(Adw.PreferencesDialog):
         self._trusted_group.add(why)
         self._trusted_rows.append(why)
 
+    def _on_name_typed(self, row: Adw.EntryRow) -> None:
+        """Phones ignore a computer with a longer name, so there is no
+        typing one."""
+        text = row.get_text()
+        used = len(text.encode())
+        if used > MAX_ANNOUNCED_BYTES:
+            # Not from inside the signal: the entry is still changing.
+            idle(lambda: row.set_text(shorten(row.get_text())))
+        self.preview_row.set_subtitle(_esc(announced_name(text)))
+        self.preview_row.set_tooltip_text(
+            f"{min(used, MAX_ANNOUNCED_BYTES)} of {MAX_ANNOUNCED_BYTES} bytes. "
+            "Letters outside the Latin alphabet and emoji take several.")
+
     def _on_name_applied(self, row: Adw.EntryRow) -> None:
-        name = row.get_text().strip()
+        name = shorten(row.get_text())
         if not name:
             self._on_name_reset(None)
             return
