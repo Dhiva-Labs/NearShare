@@ -15,6 +15,9 @@ shared one version number since then; the Debian package keeps its own `~noble1`
 - A new main window: this computer in front, the devices nearby around it, each with a shape and
   colour of its own. Files wait in front until you pick a device, also when only one is nearby. The PIN
   is shown as four separate digits and progress as a ring around the device.
+- The window fits every tile: one column when narrow, two when wide, and a plain list of devices
+  where the picture has no room. Nothing overlaps or is cut off from 360x294 up, also with large text.
+- Only one NearShare shows in the app grid. "NearShare (send to phone)" goes away on update.
 - The send window opened from the right-click menu uses the same picture.
 - Incoming requests list every file with its type and size. Accept works after a moment and is no
   longer the default button.
@@ -22,6 +25,10 @@ shared one version number since then; the Debian package keeps its own `~noble1`
 - Dependencies: cryptography 51.0.1, zeroconf 0.154.1, protobuf 7.37.1.
 
 ### Added
+- Trusted devices: pair two computers with NearShare 1.2 once, by comparing the PIN on both, and
+  files between them are accepted without asking. Preferences lists them, to rename or remove. A
+  device that only has the same name is asked about, with a warning. Phones cannot be trusted this
+  way; the window and the README say why.
 - "Send with NearShare" in the right-click menu of Files, Nemo, Dolphin and Thunar with the `.deb`,
   `.rpm` and Arch packages. The snap and the Flatpak add it with one command, shown in the app:
   `nearshare menu-script | sh`.

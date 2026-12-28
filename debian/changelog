@@ -6,6 +6,8 @@ nearshare (1.2.0~noble1) noble; urgency=medium
     and Thunar.
   * New main window with the nearby devices around this computer; files can
     be pasted, opened with NearShare, and sent again after a failure.
+  * Trust another computer with NearShare 1.2 after comparing the PIN once.
+  * The window adapts to every tile; one entry in the app grid.
   * Follow the computer to another network without a restart; receive files
     with long names in any script; report every failed transfer.
   * The Ctrl+Alt+N shortcut works with this package.

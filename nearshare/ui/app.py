@@ -1759,6 +1759,7 @@ class NearShareApplication(Adw.Application):
         self.service: NearShareService | None = None
         self.window: NearShareWindow | None = None
         self._start_hidden = False
+        self._start_error = ""
         # True from launch until the service has finished starting.
         self.starting_visible = True
         # Progress arrives once per 512 KB chunk on the asyncio thread;
@@ -1828,9 +1829,11 @@ class NearShareApplication(Adw.Application):
             self.starting_visible = False
             if exc is not None:
                 log.error("service failed to start: %s", exc)
+                self._start_error = (
+                    f"NearShare couldn't start: {describe_error(exc)}")
                 idle(self._with_window(lambda w: (
                     w.update_visibility(False),
-                    w.toast(f"NearShare couldn't start: {describe_error(exc)}"))))
+                    w.toast(self._start_error))))
                 return
             idle(self._with_window(
                 lambda w: w.update_ble_status(self.service.ble_status)))
@@ -1858,13 +1861,15 @@ class NearShareApplication(Adw.Application):
                 "on_transfer_complete", dev, paths),
             on_error=lambda dev, err: finished("on_transfer_error", dev, err),
             on_text=lambda dev, text: idle(
-                self._with_window(lambda w: w.show_text(session, dev, text))),
+                self._with_window(lambda w: w.show_text(session, dev, text),
+                                  True)),
             on_pin=lambda dev, pin: idle(
                 self._with_window(lambda w: w.on_pin(session, dev, pin))),
             on_trusted=lambda _dev, _who: idle(
                 self._with_window(lambda w: w.on_trusted(session))),
             on_auto_accept=lambda request: idle(
-                self._with_window(lambda w: w.on_auto_accept(session, request))),
+                self._with_window(lambda w: w.on_auto_accept(session, request),
+                                  True)),
             on_unproven=lambda dev, pin: self._ask_window(
                 "show_unproven", session, dev, pin),
             on_pair_request=lambda request: self._ask_window(
@@ -1885,15 +1890,24 @@ class NearShareApplication(Adw.Application):
         # Icon association on GNOME/Wayland comes from the .desktop file
         # matching APP_ID; the explicit default covers X11 and non-GNOME.
         Gtk.Window.set_default_icon_name(APP_ID)
+        if self._start_hidden:
+            # Started at login: no window until somebody opens it or a
+            # transfer needs one. That saves the memory and the work.
+            self._start_hidden = False
+            return
+        self._need_window().present()
+
+    def _need_window(self) -> NearShareWindow:
         if self.window is None:
             install_css()
             self.window = NearShareWindow(self)
-        if self._start_hidden:
-            # Started at login: the window exists, so an incoming
-            # transfer can raise it, but stays out of the way until then.
-            self._start_hidden = False
-            return
-        self.window.present()
+            # What it missed while it did not exist.
+            if self.service.browser.peers:
+                self.window.update_peers(dict(self.service.browser.peers))
+            self.window.update_ble_status(self.service.ble_status)
+            if self._start_error:
+                self.window.toast(self._start_error)
+        return self.window
 
     def do_shutdown(self) -> None:
         if self.hotspot.active:
@@ -1978,13 +1992,13 @@ class NearShareApplication(Adw.Application):
         if self.window is not None:
             self.window.on_progress(session, *value)
 
-    def _with_window(self, fn):
-        """Wrap a window-method call so callbacks that fire before any
-        window has ever been created (service starts in do_startup,
-        before do_activate) are silently no-ops instead of crashing."""
+    def _with_window(self, fn, create: bool = False):
+        """Wrap a window-method call. As long as there is no window (see
+        do_activate) it does nothing, unless create says that somebody has
+        to see this."""
         def call() -> None:
-            if self.window is not None:
-                fn(self.window)
+            if self.window is not None or create:
+                fn(self._need_window())
         return call
 
     async def _ask_window(self, method: str, session: str, *args: Any) -> bool:
@@ -1992,11 +2006,8 @@ class NearShareApplication(Adw.Application):
         GTK thread) has answered. See asyncio_glue.bridge_future_to_asyncio
         for how the two threads meet."""
         future, set_result = bridge_future_to_asyncio(self.asyncio_thread.loop)
-        if self.window is None:
-            # The service started before the window: nobody to ask, so no.
-            return False
         idle(self._with_window(
-            lambda w: getattr(w, method)(session, *args, set_result)))
+            lambda w: getattr(w, method)(session, *args, set_result), True))
         return await future
 
 

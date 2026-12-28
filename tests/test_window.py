@@ -104,11 +104,14 @@ def press(dialog, label: str) -> None:
 
 
 def test_receive(app, outside: Outside) -> None:
-    window, port = app.window, app.service.port
+    port = app.service.port
     name = "Tom & Ana's <b>phone</b>"
     sender = outside.do(phone(port, name, "127.0.0.2"))
-    assert not window._requests, "a connection alone must not show anything"
+    pump(0.1)
+    assert app.window is None, "a connection alone must not show anything"
     outside.do(sender.send_sharing_frame(introduction(files=[("a.txt", 5, 10)])))
+    wait_for(lambda: app.window is not None)
+    window = app.window
     wait_for(lambda: window._requests)
     (session, (request, _set, dialog)), = window._requests.items()
     assert request.device_name == name and request.pin == sender.pin
@@ -460,7 +463,10 @@ def main() -> int:
     app.register(None)
     app.service.download_dir = TMP / "mine"
     app.service.accept_while_hidden = True
+    # Started hidden: no window until something needs one.
+    app._start_hidden = True
     app.activate()
+    assert app.window is None
     wait_for(lambda: app.service.browser.active and app.service.port)
     outside = Outside()
     test_receive(app, outside)

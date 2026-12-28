@@ -88,6 +88,7 @@ and [Security notes](#security-notes).
 - [Working principle](#working-principle)
 - [Install](#install)
 - [Usage](#usage)
+- [Trusted devices](#trusted-devices)
 - [Direct mode (experimental)](#direct-mode-experimental)
 - [Limitations](#limitations)
 - [Security notes](#security-notes)
@@ -438,12 +439,37 @@ from its name, so you recognise it; the PIN is what proves who it is.
   without finding the window. Received files can be opened, shown in Files,
   or dragged out of the list.
 - **Nobody there?** Look Again (F5) starts the search over.
+- **Trust another computer**: see [Trusted devices](#trusted-devices).
 - **Preferences** (Ctrl+,): the name other devices see, where received
   files are saved, and Start at login.
 
 Closing the window keeps NearShare running so it can still receive; quit
 from the menu or with Ctrl+Q. `nearshare gui --background` starts it
 without showing the window, which is what Start at login uses.
+
+### Trusted devices
+
+Files between two of your own computers need no question each time. On one of
+them, right-click the other in the window and choose **Trust This Device**.
+Both show a PIN; if it is the same, agree on both. From then on:
+
+- what one sends, the other saves to its download folder without asking, and
+  shows a notification. Nothing is opened by itself, and size, name and disk
+  space are checked as always;
+- the computers prove who they are with a key, not with their name. If a
+  device with the name of a trusted one cannot do that, you get a warning
+  before anything is received or sent.
+
+Trust is off until you do this, works per device, and can be taken back in
+**Preferences → Trusted devices**. Both computers need NearShare 1.2.
+
+**Why not phones?** Quick Share gives a phone no lasting proof of who it is
+that NearShare could check. It has one for devices of the same Google account
+and for contacts, but the certificates needed to check it come from Google's
+servers and change every three days; to everybody else the phone sends random
+bytes. What is left is its name, and anybody can choose the same name. So
+NearShare asks every time. The quickest safe way is the **Accept** button in
+the notification, which shows the PIN next to it.
 
 ### CLI
 
@@ -554,8 +580,8 @@ covered further here.
   visibility; there's no "Contacts only" or "Your devices" mode, and
   the phone will show this machine under its "Everyone" list.
 - **No Google account trust** — see [Security notes](#security-notes);
-  every transfer needs a manual PIN confirmation, even between two of
-  your own machines.
+  every transfer from a phone needs a manual PIN confirmation. Between two
+  computers with NearShare, [Trusted devices](#trusted-devices) do without.
 
 ## Security notes
 
@@ -566,7 +592,7 @@ covered further here.
 - **PIN verification is the trust anchor**: the commitment scheme in
   UKEY2 (§4 above) guarantees that if both screens show the same
   4-digit PIN, the key exchange wasn't tampered with. NearShare has no
-  other identity check — always compare the PIN before accepting a
+  other identity check for phones — always compare the PIN before accepting a
   transfer from a device you don't recognize. Names, shapes and colours are
   no proof: anyone can choose a name.
 - **Hidden means unreachable**: with visibility off, connections are refused,
@@ -575,9 +601,17 @@ covered further here.
   devices signed into the same Google account skip PIN confirmation
   ("paired key" trust). NearShare doesn't implement Google account
   certificates at all, so it always reports `UNABLE` to pair that way,
-  which forces PIN confirmation on *every single transfer* — there is
-  no way to mark a device as permanently trusted. This is a deliberate
-  simplification, not a missing feature to be worked around.
+  which forces PIN confirmation on every transfer with a phone.
+- **How trusted computers prove themselves**
+  ([trust.py](nearshare/core/trust.py)): each has an Ed25519 key, exchanged
+  once inside a session whose PIN both people compared. In every later
+  session each side signs the UKEY2 auth string, which only the two ends of
+  that session share, together with its role. A recorded or passed-on
+  signature does not fit any other session. It travels in a field that other
+  Quick Share programs ignore; leaving it out only leads back to the
+  question. The key and the list are in
+  `~/.config/nearshare/trusted-devices.json`, readable by you alone. Like
+  the rest, this has had no independent review.
 
 ## Development and tests
 
