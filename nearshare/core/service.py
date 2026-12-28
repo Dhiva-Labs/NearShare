@@ -9,6 +9,7 @@ running app:
     {"cmd": "status"}                      -> {"visible": true, ...}
     {"cmd": "on"} / {"cmd": "off"} / {"cmd": "toggle"}
     {"cmd": "peers"}                       -> {"peers": [...]}
+    {"cmd": "look-again"}                  -> {"ok": true}
     {"cmd": "send", "peer": "<instance>", "files": ["/path", ...]}
 
 What a stranger on the network can cause here is limited in three places:
@@ -112,6 +113,7 @@ class NearShareService:
         self.port: int | None = None
         self._server: asyncio.Server | None = None
         self._control: asyncio.Server | None = None
+        self._control_path = control_socket_path()
         self._advertiser: Advertiser | None = None
         self._ble = BleAdvertiser()
         self.ble_status = "off"  # "on", "off", or "unavailable: <why>"
@@ -214,6 +216,10 @@ class NearShareService:
         for server in (self._server, self._control):
             if server is not None:
                 server.close()  # no new connections
+        if self._control is not None:
+            # Only a socket this instance made: after AlreadyRunning the
+            # file belongs to the instance that is running.
+            self._control_path.unlink(missing_ok=True)
         try:
             await self.set_visible(False)
         except Exception as exc:  # e.g. the network went away
@@ -224,20 +230,18 @@ class NearShareService:
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.wait(tasks, timeout=5)
+            await asyncio.wait(tasks, timeout=2.5)
         if self._ble_scanner.active:
             await asyncio.to_thread(self._ble_scanner.stop)
         await self.browser.stop()
-        if self._control is not None:
-            # Only a socket this instance made: after AlreadyRunning the
-            # file belongs to the instance that is running.
-            control_socket_path().unlink(missing_ok=True)
-        for server in (self._server, self._control):
-            if server is not None:
-                try:
-                    await asyncio.wait_for(server.wait_closed(), 2)
-                except asyncio.TimeoutError:
-                    pass
+        closing = [asyncio.ensure_future(server.wait_closed())
+                   for server in (self._server, self._control)
+                   if server is not None]
+        if closing:
+            # Waits for the other ends as well; they may take their time.
+            await asyncio.wait(closing, timeout=0.5)
+            for waiter in closing:
+                waiter.cancel()
         self._server = self._control = None
 
     # ------------------------------------------------------------ visibility
@@ -490,7 +494,7 @@ class NearShareService:
     # ------------------------------------------------------------ control API
 
     async def _start_control_socket(self) -> None:
-        path = control_socket_path()
+        path = self._control_path = control_socket_path()
         if path.exists():
             if await _instance_is_alive(path):
                 raise AlreadyRunning(
@@ -561,6 +565,9 @@ class NearShareService:
             else:
                 visible = await self.set_visible(cmd == "on")
             return {"visible": visible}
+        if cmd == "look-again":
+            await self.look_again()
+            return {"ok": True}
         if cmd == "peers":
             return {"peers": [
                 {"instance": name, "name": p.device_name, "host": p.host,

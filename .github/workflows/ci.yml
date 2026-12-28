@@ -200,7 +200,7 @@ jobs:
           cp -r tests "$RUNNER_TEMP/pkgtests/tests"
           cd "$RUNNER_TEMP/pkgtests"
           export PYTHONPATH=/usr/share/nearshare
-          for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control; do
+          for m in test_loopback test_payload_routing test_security test_single_instance test_transfer_control test_hostile_peer; do
             echo "::group::tests.$m"
             python3 -m "tests.$m"
             echo "::endgroup::"
@@ -224,6 +224,18 @@ jobs:
           export XDG_RUNTIME_DIR
           xvfb-run -a -s '-screen 0 1280x1024x24 -ac' \
             dbus-run-session -- python3 gui-smoke.py
+
+      # Receiving, sending, cancelling and a second start, through the real
+      # window and over real connections on this machine.
+      - name: Drive the window
+        run: |
+          cd "$RUNNER_TEMP/pkgtests"
+          export PYTHONPATH=/usr/share/nearshare GSK_RENDERER=cairo GDK_BACKEND=x11
+          XDG_RUNTIME_DIR=$(mktemp -d)
+          export XDG_RUNTIME_DIR
+          xvfb-run -a -s '-screen 0 1280x1024x24 -ac' \
+            dbus-run-session -- python3 -m tests.test_window | tee window.txt
+          grep -F "WINDOW TESTS PASSED" window.txt
 
       - uses: actions/upload-artifact@v7
         with:

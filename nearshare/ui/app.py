@@ -2,11 +2,12 @@
 `NearShareService` core (see core/service.py, core/connection.py,
 core/mdns.py).
 
-The window has four parts: the visibility switch, the nearby devices
-list (click a device, or drop files on it, to send), the transfers list
-with live progress, and the experimental Direct-mode hotspot. Incoming
-transfers raise a PIN dialog and a desktop notification with Accept and
-Decline buttons, so they can be answered while the window is hidden.
+The window shows the devices nearby around this computer (see nearby.py):
+click one, or drop files on it, to send. Above that is the visibility
+switch, below it the transfers and the experimental Direct-mode hotspot.
+Incoming transfers raise a dialog with the PIN and a desktop notification
+with Accept and Decline buttons, so they can be answered while the window
+is hidden.
 
 Threading model: see asyncio_glue.py's module docstring. In short, the
 asyncio loop the service depends on runs on its own background thread;
@@ -18,9 +19,9 @@ into the service goes back out via `self.app.asyncio_thread.run_coroutine`.
 from __future__ import annotations
 
 import asyncio
-import itertools
 import logging
 import os
+import secrets
 import sys
 import time
 from pathlib import Path
@@ -35,21 +36,22 @@ gi.require_version("Pango", "1.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from .. import __version__, autostart, cli  # noqa: E402
-from ..core.connection import Events, TransferRequest  # noqa: E402
+from ..core.connection import (Events, TransferRequest,  # noqa: E402
+                               describe_error)
 from ..core.hotspot import Hotspot, HotspotError  # noqa: E402
 from ..core.mdns import Peer  # noqa: E402
 from ..core.service import NearShareService, default_device_name  # noqa: E402
 from . import prefs  # noqa: E402
 from .asyncio_glue import (AsyncioThread, Coalescer,  # noqa: E402
                            bridge_future_to_asyncio, idle)
-from .fmt import (count_files, describe_files, device_icon,  # noqa: E402
-                  device_type_name, human_duration, human_size, human_speed,
-                  split_sendable, total_size)
+from .fmt import (count_files, describe_files,  # noqa: E402
+                  human_duration, human_size, human_speed, split_sendable,
+                  total_size)
+from .nearby import (Badge, DeviceList, NearbyField,  # noqa: E402
+                     PinDisplay, Tray, add_file_drag, add_file_drop, announce,
+                     empty_state, file_icon, label_widget, settle)
 from .qrcode import QrCodeArea, wifi_qr_payload  # noqa: E402
-from .style import APP_ID, install_css as _install_css  # noqa: E402,F401
-
-_APT_INSTALL_COMMAND = ("sudo add-apt-repository ppa:dhiva-labs/apps && "
-                       "sudo apt install nearshare")
+from .style import APP_ID, install_css  # noqa: E402
 
 log = logging.getLogger("nearshare.ui.app")
 
@@ -74,10 +76,28 @@ _SNAP_INTERFACES = (
      "Needed for the built-in hotspot when there is no shared Wi-Fi."),
 )
 
-# Kept for tools/ and anything else that imported the old private names.
-_human_size = human_size
-_human_speed = human_speed
-_human_duration = human_duration
+# An incoming request can appear while someone is typing or clicking; the
+# Accept button only works once it has been on screen for this long.
+ACCEPT_DELAY_MS = 700
+# What a received file must not be opened as with a single click here: the
+# application behind it may run what is inside.
+_NOT_OPENED = ("application/x-executable", "application/x-sharedlib",
+               "application/x-shellscript", "application/x-desktop",
+               "application/x-java-archive", "application/java-archive",
+               "application/vnd.debian.binary-package", "application/x-rpm",
+               "application/vnd.appimage", "application/x-iso9660-appimage",
+               "application/x-ms-dos-executable", "application/x-msdownload",
+               "application/x-msi", "application/vnd.flatpak",
+               "application/vnd.flatpak.ref", "application/vnd.snap",
+               "application/x-perl", "text/x-python", "text/html",
+               "application/xhtml+xml", "image/svg+xml")
+
+
+def can_open(path: Path) -> bool:
+    """Whether to offer Open, and not only Show in Files, for a file that
+    someone else sent."""
+    kind, _uncertain = Gio.content_type_guess(path.name, None)
+    return not any(Gio.content_type_is_a(kind, bad) for bad in _NOT_OPENED)
 
 
 def _esc(text: str) -> str:
@@ -87,44 +107,42 @@ def _esc(text: str) -> str:
 
 
 class _TransferRow:
-    """One row in the Transfers section, tracking a single (device,
-    direction) session -- see NearShareWindow._active / _completed for
-    how rows are keyed and retired.
+    """One transfer in the list: who, what, how far, and what can be done
+    with it now (cancel, open, show in Files, try again)."""
 
-    The row is a title and status line over a full-width progress bar.
-    A bar squeezed in beside the text, as a row suffix, left no room for
-    either in a narrow window.
-    """
-
-    def __init__(self, group: Adw.PreferencesGroup, title: str,
-                 total: int, on_remove: Callable[["_TransferRow"], None],
-                 icon_name: str = "emblem-synchronizing-symbolic",
-                 on_cancel: Callable[["_TransferRow"], None] | None = None,
-                 detail: str = "") -> None:
-        # What is being transferred ("report.pdf and 2 more"). Kept out
-        # of the title so a long file name cannot crowd out the device.
-        self.detail = detail
+    def __init__(self, group: Adw.PreferencesGroup, device: str,
+                 receiving: bool, names: list[str], total: int,
+                 on_cancel: Callable[["_TransferRow"], None],
+                 on_remove: Callable[["_TransferRow"], None],
+                 on_retry: Callable[["_TransferRow"], None] | None = None,
+                 device_type: int = 0) -> None:
+        self.device = device
+        self.receiving = receiving
+        # What is being transferred ("report.pdf and 2 more").
+        self.detail = describe_files([Path(n) for n in names])
         self.total = total
         self.done = 0
         self.finished = False
+        self.paths: list[Path] = []
         # Reset when the first byte moves: a send spends its first
         # seconds waiting for the other person to accept, and counting
         # that would understate the speed for the whole transfer.
         self.started_at = self._created_at = time.monotonic()
         self._moving = False
-        self._waiting_text = "Connecting…"
-        self._on_remove = on_remove
-        self._on_cancel = on_cancel
+        self._waiting_text = "Starting…" if receiving else "Connecting…"
+        self._on_cancel, self._on_remove = on_cancel, on_remove
+        self._on_retry = on_retry
 
         self.row = Adw.PreferencesRow(activatable=False, selectable=False)
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         self.row.set_child(outer)
-
-        line = Gtk.Box(spacing=12, margin_top=10, margin_bottom=10,
-                       margin_start=12, margin_end=8)
+        line = Gtk.Box(spacing=10, margin_top=8, margin_bottom=8,
+                       margin_start=10, margin_end=8)
         outer.append(line)
-        self.status_icon = Gtk.Image.new_from_icon_name(icon_name)
-        line.append(self.status_icon)
+        # The same badge as in the picture above, so it is clear at a
+        # glance which device this is about.
+        self.badge = Badge(device, device_type, size=34)
+        line.append(self.badge)
 
         text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
                        hexpand=True, valign=Gtk.Align.CENTER)
@@ -132,8 +150,8 @@ class _TransferRow:
         # A long device name ellipsizes; the status line wraps, so a long
         # error message stays fully readable.
         self.title_label = Gtk.Label(
-            label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END,
-            css_classes=["heading"])
+            label=f"{'From' if receiving else 'To'} {device}", xalign=0,
+            ellipsize=Pango.EllipsizeMode.END, css_classes=["heading"])
         self.subtitle_label = Gtk.Label(
             xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
             css_classes=["caption", "dim-label"])
@@ -141,38 +159,41 @@ class _TransferRow:
         text.append(self.subtitle_label)
 
         self.open_button = Gtk.Button(
+            label="Open", valign=Gtk.Align.CENTER, visible=False)
+        self.open_button.connect("clicked", lambda _b: _launch(self.paths[0]))
+        self.folder_button = Gtk.Button(
             icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER,
-            tooltip_text="Show in Files", visible=False,
-            css_classes=["flat"])
-        line.append(self.open_button)
-        self.remove_button = Gtk.Button(
+            visible=False, css_classes=["flat"])
+        self.folder_button.connect("clicked",
+                                   lambda _b: _show_in_files(self.paths))
+        self.retry_button = Gtk.Button(
+            label="Try Again", valign=Gtk.Align.CENTER, visible=False)
+        self.retry_button.connect(
+            "clicked", lambda _b: self._on_retry and self._on_retry(self))
+        # The one button cancels a running transfer and dismisses a
+        # finished one.
+        self.close_button = Gtk.Button(
             icon_name="window-close-symbolic", valign=Gtk.Align.CENTER,
             css_classes=["flat"])
-        self.remove_button.connect("clicked", self._on_button_clicked)
-        line.append(self.remove_button)
+        self.close_button.connect("clicked", self._on_close_clicked)
+        for button in (self.open_button, self.retry_button,
+                       self.folder_button, self.close_button):
+            line.append(button)
 
         self.progress = Gtk.ProgressBar(css_classes=["transfer-progress"])
         outer.append(self.progress)
-
         group.add(self.row)
         self._group = group
         self._sync_button()
         self._update_subtitle()
 
-    # The one button cancels a running transfer and dismisses a finished
-    # one. Before, it only ever removed the row, and the transfer it
-    # appeared to stop kept running out of sight.
     def _sync_button(self) -> None:
-        if self.finished or self._on_cancel is None:
-            self.remove_button.set_tooltip_text("Remove from this list")
-        else:
-            self.remove_button.set_tooltip_text("Cancel transfer")
+        text = "Remove from this list" if self.finished else "Cancel transfer"
+        self.close_button.set_tooltip_text(text)
+        label_widget(self.close_button, f"{text}: {self.title_label.get_label()}")
 
-    def _on_button_clicked(self, _button: Gtk.Button) -> None:
-        if not self.finished and self._on_cancel is not None:
-            self._on_cancel(self)
-        else:
-            self._on_remove(self)
+    def _on_close_clicked(self, _button: Gtk.Button) -> None:
+        (self._on_remove if self.finished else self._on_cancel)(self)
 
     def set_waiting_text(self, text: str) -> None:
         """Status shown until bytes start moving (connecting, the PIN)."""
@@ -183,10 +204,9 @@ class _TransferRow:
         if self.finished:
             return
         if not self._moving and self.done == 0:
-            self.subtitle_label.set_label(self._waiting_text)
+            self.subtitle_label.set_label(f"{self.detail} · {self._waiting_text}")
             return
-        pct = int(self.done * 100 / self.total) if self.total else 0
-        parts = [f"{human_size(self.done)} of {human_size(self.total)} ({pct}%)"]
+        parts = [f"{human_size(self.done)} of {human_size(self.total)}"]
         # Held back for the first half second so a burst of early
         # callbacks doesn't show a wildly wrong rate.
         elapsed = time.monotonic() - self.started_at
@@ -198,64 +218,94 @@ class _TransferRow:
                 parts.append(f"{human_duration(eta)} left")
         self.subtitle_label.set_label(" · ".join(parts))
 
+    @property
+    def fraction(self) -> float:
+        return min(1.0, self.done / self.total) if self.total else 0.0
+
     def update_progress(self, done: int, total: int) -> None:
         if self.finished:
             return
         if not self._moving and done > 0:
             self._moving = True
-            # Unless something set the clock deliberately (the
-            # screenshot tools backdate it to show a realistic speed).
+            # Unless something set the clock deliberately (the screenshot
+            # tool backdates it to show a realistic speed).
             if self.started_at == self._created_at:
                 self.started_at = time.monotonic()
         self.done, self.total = done, total or self.total
-        self.progress.set_fraction(
-            min(1.0, self.done / self.total) if self.total else 0.0)
+        self.progress.set_fraction(self.fraction)
         self._update_subtitle()
 
-    def _finish(self, icon_name: str, css_class: str, text: str) -> None:
+    def _finish(self, text: str) -> None:
         self.finished = True
         self.progress.set_visible(False)
-        self.status_icon.set_from_icon_name(icon_name)
-        self.status_icon.add_css_class(css_class)
         self.subtitle_label.set_label(text)
         self._sync_button()
 
-    def mark_complete(self, folder: Path | None, count: int) -> None:
+    def mark_complete(self, paths: list[Path]) -> None:
         elapsed = human_duration(time.monotonic() - self.started_at)
         size = f" · {human_size(self.total)}" if self.total else ""
-        what = self.detail or count_files(count)
-        self._finish("emblem-ok-symbolic", "success",
-                     f"Done · {what}{size} · {elapsed}")
-        if folder is not None:
-            self.open_button.set_visible(True)
-            self.open_button.set_tooltip_text(f"Show in {folder}")
-            self.open_button.connect(
-                "clicked", lambda _b: _open_folder(folder))
+        verb = "Received" if self.receiving else "Sent"
+        self._finish(f"{verb} {self.detail}{size} · {elapsed}")
+        self.subtitle_label.remove_css_class("dim-label")
+        if not self.receiving or not paths:
+            return
+        self.paths = paths
+        self.folder_button.set_visible(True)
+        self.folder_button.set_tooltip_text(f"Show in {paths[0].parent}")
+        self.open_button.set_visible(len(paths) == 1 and can_open(paths[0]))
+        # Received files can be dragged on: to a folder, a chat, or onto
+        # another device above.
+        add_file_drag(self.row, lambda: self.paths)
+        self.row.set_tooltip_text("Drag to put the files somewhere else")
 
     def mark_error(self, message: str) -> None:
-        self._finish("dialog-error-symbolic", "error", f"Failed: {message}")
+        message = message[:1].upper() + message[1:]
+        self._finish(f"{self.detail} · {message}")
         self.subtitle_label.remove_css_class("dim-label")
         self.subtitle_label.add_css_class("error")
+        self.retry_button.set_visible(self._on_retry is not None)
 
     def mark_cancelled(self) -> None:
-        self._finish("process-stop-symbolic", "dim-label", "Cancelled")
+        self._finish(f"{self.detail} · Cancelled")
+        self.retry_button.set_visible(self._on_retry is not None)
 
     def remove(self) -> None:
         self._group.remove(self.row)
 
 
+def _launch(path: Path) -> None:
+    try:
+        Gio.AppInfo.launch_default_for_uri(
+            GLib.filename_to_uri(str(path), None), None)
+    except GLib.Error as exc:
+        log.warning("could not open %s: %s", path, exc)
+        _open_folder(path.parent)
+
+
+def _show_in_files(paths: list[Path]) -> None:
+    """Open the folder with the file selected, where that is possible."""
+    def after(launcher: Gtk.FileLauncher, result: Gio.AsyncResult) -> None:
+        try:
+            launcher.open_containing_folder_finish(result)
+        except GLib.Error as exc:
+            log.info("cannot select the file (%s); opening its folder", exc)
+            _open_folder(paths[0].parent)
+
+    if paths[0].exists():
+        Gtk.FileLauncher.new(Gio.File.new_for_path(str(paths[0]))
+                             ).open_containing_folder(None, None, after)
+    else:
+        _open_folder(paths[0].parent)
+
+
 def _open_folder(folder: Path) -> None:
+    if not folder.is_dir():
+        return
     uri = GLib.filename_to_uri(str(folder), None)
     try:
         Gio.AppInfo.launch_default_for_uri(uri, None)
     except GLib.Error as exc:
         log.warning("could not open %s: %s", folder, exc)
-
-
-def _paths_from_drop(value: Any) -> list[Path]:
-    """Local paths out of a Gdk.FileList drop (or a single Gio.File)."""
-    files = value.get_files() if hasattr(value, "get_files") else [value]
-    return [Path(f.get_path()) for f in files if f.get_path()]
 
 
 def _copy_row_button(text_getter: Callable[[], str | None],
@@ -280,30 +330,23 @@ class NearShareWindow(Adw.ApplicationWindow):
 
     def __init__(self, application: "NearShareApplication") -> None:
         super().__init__(application=application, title="NearShare",
-                         default_width=480, default_height=680,
+                         default_width=500, default_height=740,
                          width_request=360, height_request=440)
         self.app = application
-        self._peer_rows: dict[str, Adw.ActionRow] = {}
-        self._peer_buttons: dict[str, Gtk.Button] = {}
-        self._peers: dict[str, Peer] = {}
-        # One row per (device, direction) *active* transfer, updated in
-        # place as progress events arrive (done/total are cumulative
-        # across the whole batch, not per-file -- see connection.py's
-        # _send_file/_receive_payloads). On completion/error the row
-        # moves into _completed (capped at the 5 most recent) so the
-        # outcome stays visible. See _find_active_row for how
-        # progress/complete/error callbacks (which only carry a device
-        # name, not a direction) are matched back to a key.
-        self._active: dict[tuple[str, str], _TransferRow] = {}
+        # Every transfer is a session with an id of its own (see
+        # NearShareService.events_for): names are chosen by the devices,
+        # and two of them can have the same one.
+        self._active: dict[str, _TransferRow] = {}
         self._completed: list[_TransferRow] = []
-        # Files chosen (dropped on the window, or picked with the header
-        # button) before a device was: the next device clicked gets them.
+        self._pins: dict[str, tuple[str, str]] = {}  # session: pin, device
+        # Files chosen (dropped, pasted, picked, or opened with NearShare)
+        # before a device was: the next device clicked gets them.
         self._staged: list[Path] = []
-        # Incoming requests waiting for an answer, by id, so the dialog
-        # and the notification buttons can both resolve the same one.
+        # Incoming requests waiting for an answer, by session, so the
+        # dialog and the notification buttons can both resolve the same one.
         self._requests: dict[str, tuple[TransferRequest, Callable[[bool], None],
                                         Adw.AlertDialog]] = {}
-        self._request_ids = itertools.count(1)
+        self._answer_tokens: dict[str, str] = {}
         self._updating_visibility_switch = False
         self._updating_hotspot_switch = False
         # Only nag once per process run that closing the window doesn't
@@ -311,10 +354,12 @@ class NearShareWindow(Adw.ApplicationWindow):
         # length (see _show_background_explainer); repeating a dialog
         # every time would be the annoying kind of "helpful".
         self._background_notice_sent = False
+        self._setup_asked_for = False
 
         self.connect("close-request", self._on_close_request)
         self._install_actions()
         self._build_ui()
+        self.connect("notify::is-active", self._on_active_changed)
 
     # -------------------------------------------------------------- build
 
@@ -323,18 +368,34 @@ class NearShareWindow(Adw.ApplicationWindow):
             ("send-files", lambda *_: self._choose_files_to_stage()),
             ("show-setup", lambda *_: self._show_setup_again()),
             ("clear-transfers", lambda *_: self._clear_finished()),
+            ("look-again", lambda *_: self._look_again()),
         ):
             action = Gio.SimpleAction.new(name, None)
             action.connect("activate", handler)
             self.add_action(action)
 
+        # Not application shortcuts: those come before the focused widget,
+        # and would take Ctrl+V from a text field and Escape from a dialog.
+        keys = Gtk.ShortcutController(
+            propagation_phase=Gtk.PropagationPhase.BUBBLE)
+        for trigger, run in (("<Control>v", self._paste_files),
+                             ("Escape", lambda: self._set_staged([]))):
+            def act(_widget, _args, run=run) -> bool:
+                if self.get_visible_dialog() is not None:
+                    return False
+                run()
+                return True
+
+            keys.add_shortcut(Gtk.Shortcut.new(
+                Gtk.ShortcutTrigger.parse_string(trigger),
+                Gtk.CallbackAction.new(act)))
+        self.add_controller(keys)
+
     def _build_ui(self) -> None:
         toolbar_view = Adw.ToolbarView()
         self.set_content(toolbar_view)
 
-        self.window_title = Adw.WindowTitle(
-            title="NearShare", subtitle=self.app.service.device_name)
-        header = Adw.HeaderBar(title_widget=self.window_title)
+        header = Adw.HeaderBar(title_widget=Adw.WindowTitle(title="NearShare"))
 
         send_button = Gtk.Button(
             icon_name="document-send-symbolic",
@@ -345,10 +406,11 @@ class NearShareWindow(Adw.ApplicationWindow):
         menu = Gio.Menu()
         primary = Gio.Menu()
         primary.append("Send Files…", "win.send-files")
+        primary.append("Look for Devices Again", "win.look-again")
         primary.append("Preferences", "app.preferences")
         menu.append_section(None, primary)
         secondary = Gio.Menu()
-        secondary.append("Setup Tips", "win.show-setup")
+        secondary.append("Setup and Right-Click Menu", "win.show-setup")
         secondary.append("About NearShare", "app.about")
         secondary.append("Quit", "app.quit")
         menu.append_section(None, secondary)
@@ -358,12 +420,6 @@ class NearShareWindow(Adw.ApplicationWindow):
         header.pack_end(menu_button)
         toolbar_view.add_top_bar(header)
 
-        # Shown while files are staged and no device has been picked yet.
-        self.staged_banner = Adw.Banner(button_label="Cancel", revealed=False)
-        self.staged_banner.connect(
-            "button-clicked", lambda _b: self._set_staged([]))
-        toolbar_view.add_top_bar(self.staged_banner)
-
         self.toast_overlay = Adw.ToastOverlay()
         toolbar_view.set_content(self.toast_overlay)
 
@@ -372,10 +428,10 @@ class NearShareWindow(Adw.ApplicationWindow):
         page = Adw.PreferencesPage()
         self.toast_overlay.set_child(page)
 
-        page.add(self._build_setup_group())
         page.add(self._build_visibility_group())
-        page.add(self._build_devices_group())
+        page.add(self._build_nearby_group())
         page.add(self._build_transfers_group())
+        page.add(self._build_setup_group())
         page.add(self._build_direct_mode_group())
         # The service is usually still starting when the window is built
         # (registering on mDNS takes a second or two). Show the state it
@@ -383,13 +439,9 @@ class NearShareWindow(Adw.ApplicationWindow):
         self.update_visibility(
             self.app.service.visible or self.app.starting_visible)
 
-        # Dropping files anywhere on the window stages them; dropping on
-        # a device row (which has its own target) sends straight to it.
-        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
-        drop.connect("drop", self._on_window_drop)
-        drop.connect("enter", self._on_drop_enter, page)
-        drop.connect("leave", self._on_drop_leave, page)
-        self.toast_overlay.add_controller(drop)
+        # Dropping files anywhere on the window gets them ready; dropping
+        # them on a device (which has its own target) sends them there.
+        add_file_drop(self.toast_overlay, self.stage_files, self.field)
 
         self.refresh_setup_status()
 
@@ -416,7 +468,7 @@ class NearShareWindow(Adw.ApplicationWindow):
         for key, title in (
             ("launcher_on_path", "Command-line launcher on PATH"),
             ("desktop_entries", "Desktop app entries (app grid, search)"),
-            ("nautilus", "Right-click “Send with NearShare” in Files"),
+            ("nautilus", "“Send with NearShare” in the right-click menu"),
         ):
             row = Adw.ActionRow(title=title, selectable=False)
             icon = Gtk.Image.new_from_icon_name("dialog-warning-symbolic")
@@ -457,17 +509,18 @@ class NearShareWindow(Adw.ApplicationWindow):
         self._shortcut_row.add_prefix(self._shortcut_icon)
         self.setup_expander.add_row(self._shortcut_row)
 
-        self._setup_deb_row = Adw.ActionRow(
-            title="Right-click sharing needs the .deb build",
-            subtitle=_esc("A confined snap cannot add a Files extension. "
-                          f"Run in a terminal: {_APT_INSTALL_COMMAND}"),
-            selectable=False)
-        self._setup_deb_row.set_subtitle_lines(0)
-        self._setup_deb_row.add_prefix(
+        # A sandboxed app cannot add to a file manager's menu. One command
+        # in a terminal can, and leaves a note for refresh_setup_status.
+        self._menu_command = ""
+        self._setup_menu_row = Adw.ActionRow(
+            title="“Send with NearShare” in the right-click menu",
+            selectable=False, visible=False)
+        self._setup_menu_row.set_subtitle_lines(0)
+        self._setup_menu_row.add_prefix(
             Gtk.Image.new_from_icon_name("dialog-information-symbolic"))
-        self._setup_deb_row.add_suffix(_copy_row_button(
-            lambda: _APT_INSTALL_COMMAND, self._copy_to_clipboard))
-        self.setup_expander.add_row(self._setup_deb_row)
+        self._setup_menu_row.add_suffix(_copy_row_button(
+            lambda: self._menu_command, self._copy_to_clipboard))
+        self.setup_expander.add_row(self._setup_menu_row)
 
         buttons = Gtk.Box(spacing=12, halign=Gtk.Align.END, margin_top=10,
                           margin_bottom=10, margin_start=12, margin_end=12)
@@ -484,6 +537,11 @@ class NearShareWindow(Adw.ApplicationWindow):
                                selectable=False))
 
         return self.setup_group
+
+    def _on_active_changed(self, *_args) -> None:
+        # Back from the terminal, perhaps: tick off what was done there.
+        if self.is_active() and self.setup_group.get_visible():
+            self.refresh_setup_status()
 
     def refresh_setup_status(self) -> None:
         """Re-check the desktop integration and update the setup group.
@@ -510,10 +568,10 @@ class NearShareWindow(Adw.ApplicationWindow):
         reason_for = {
             "launcher_on_path": "Provided by the snap as `nearshare`",
             "desktop_entries": "Installed by the snap itself",
-            "nautilus": "Needs the .deb build — see below",
         }
         for key, row in self._setup_rows.items():
-            done = status[key]
+            done = status[key] or (key == "nautilus"
+                                   and status["menu_command"] is not None)
             row.set_visible(not done)
             if done:
                 continue
@@ -551,14 +609,20 @@ class NearShareWindow(Adw.ApplicationWindow):
             self._shortcut_icon.set_from_icon_name(
                 "dialog-information-symbolic")
 
-        show_deb_hint = status["snap"] and not status["nautilus"]
-        self._setup_deb_row.set_visible(show_deb_hint)
+        self._menu_command = status["menu_command"] or ""
+        menu_missing = bool(self._menu_command) and not status["nautilus"]
+        self._setup_menu_row.set_visible(menu_missing)
+        self._setup_menu_row.set_subtitle(_esc(
+            "NearShare's sandbox keeps it from adding this itself. Run in "
+            f"a terminal: {self._menu_command}"))
         # Nothing to press when nothing here is actually fixable.
         self._setup_button.set_visible(status["anything_fixable"])
-        needs_attention = not status["complete"] or missing_interface
+        needs_attention = (not status["complete"] or missing_interface
+                           or menu_missing)
         # Count what is actually outstanding, not rows that only inform.
         todo = sum(1 for key in self._setup_rows
                    if not status[key] and fixable_for[key])
+        todo += 1 if menu_missing else 0
         todo += sum(1 for row in self._snap_interface_rows.values()
                     if row.get_visible())
         todo += 1 if (not status["shortcut"]
@@ -566,16 +630,19 @@ class NearShareWindow(Adw.ApplicationWindow):
         self.setup_expander.set_subtitle(
             f"{todo} optional step{'' if todo == 1 else 's'} left"
             if todo else "Notes about this install")
-        self.setup_group.set_visible(
-            needs_attention and not prefs.setup_dismissed())
+        self.setup_group.set_visible(self._setup_asked_for or (
+            needs_attention and not prefs.setup_dismissed()))
 
     def _on_hide_setup_clicked(self, _button: Gtk.Button) -> None:
         prefs.set_setup_dismissed(True)
+        self._setup_asked_for = False
         self.setup_group.set_visible(False)
         self.toast("Setup tips hidden — find them again in the menu")
 
     def _show_setup_again(self) -> None:
         prefs.set_setup_dismissed(False)
+        self._setup_asked_for = True
+        self.setup_expander.set_expanded(True)
         self.refresh_setup_status()
 
     def _on_finish_setup_clicked(self, _button: Gtk.Button) -> None:
@@ -600,7 +667,7 @@ class NearShareWindow(Adw.ApplicationWindow):
             elif status["anything_fixable"]:
                 self.toast("Setup partly finished — see remaining items")
             else:
-                self.toast("Done — the rest needs the .deb build")
+                self.toast("Done — the rest needs a command, see the list")
             self._apply_setup_status(status)
 
         self.app.asyncio_thread.run_coroutine(_do(), after)
@@ -634,65 +701,48 @@ class NearShareWindow(Adw.ApplicationWindow):
         group.add(self._ble_health_row)
         return group
 
-    def _build_devices_group(self) -> Adw.PreferencesGroup:
-        self.devices_group = Adw.PreferencesGroup(
-            title="Nearby devices",
-            description="Click a device to send it files, or drop files "
-                        "on it.")
-
+    def _build_nearby_group(self) -> Adw.PreferencesGroup:
+        group = Adw.PreferencesGroup()
+        self.tray = Tray(self._choose_files_to_stage,
+                         lambda: self._set_staged([]))
+        self.field = NearbyField(self.tray)
         # Discovery has no "I've started looking and found nothing yet"
-        # event (mdns.Browser only calls back on an actual change), so
-        # the searching/empty distinction is time-based: assume we're
-        # still warming up until either a peer shows up or a few seconds
-        # pass with none -- see _on_discovery_settle_timeout.
-        self._devices_settled = False
-        self._searching_status = Adw.StatusPage(
-            title="Looking for Nearby Devices…",
-            description="This can take a few seconds.",
-            css_classes=["compact"])
-        spinner = Gtk.Spinner(spinning=True, halign=Gtk.Align.CENTER)
-        spinner.set_size_request(32, 32)
-        self._searching_status.set_child(spinner)
-        self.devices_group.add(self._searching_status)
+        # event (mdns.Browser only calls back on an actual change), so the
+        # difference between searching and nobody there is a few seconds.
+        placeholder, self._set_searching = empty_state(self._look_again)
+        self.field.set_placeholder(placeholder)
+        self.devices = DeviceList(self.field, self._on_peer_activated,
+                                  self._send_chosen)
+        group.add(self.field)
+        self._settle_source = settle(6, self._on_search_settled)
+        return group
 
-        self._empty_devices_status = Adw.StatusPage(
-            icon_name="phone-symbolic",
-            title="No Devices Nearby",
-            description="On the other device, open Quick Share and keep "
-                        "it on screen. Both devices need to be on the "
-                        "same Wi-Fi network.",
-            css_classes=["compact"], visible=False)
-        self.devices_group.add(self._empty_devices_status)
+    def _on_search_settled(self) -> None:
+        self._settle_source = 0
+        self._set_searching(False)
 
-        GLib.timeout_add_seconds(5, self._on_discovery_settle_timeout)
-        return self.devices_group
+    def _look_again(self) -> None:
+        if self._settle_source:
+            return  # already looking
+        self._set_searching(True)
+        self.field.ping(times=3)
+        self._settle_source = settle(6, self._on_search_settled)
 
-    def _on_discovery_settle_timeout(self) -> bool:
-        if not self._devices_settled:
-            self._devices_settled = True
-            self._update_devices_empty_state()
-        return GLib.SOURCE_REMOVE  # one-shot
+        def after(_result, exc: BaseException | None) -> None:
+            if exc is not None:
+                self.toast(f"Couldn't look for devices: {describe_error(exc)}")
 
-    def _update_devices_empty_state(self) -> None:
-        has_peers = bool(self._peers)
-        self._searching_status.set_visible(
-            not has_peers and not self._devices_settled)
-        self._empty_devices_status.set_visible(
-            not has_peers and self._devices_settled)
+        self.app.asyncio_thread.run_coroutine(
+            self.app.service.look_again(), after)
 
     def _build_transfers_group(self) -> Adw.PreferencesGroup:
-        self.transfers_group = Adw.PreferencesGroup(title="Transfers")
+        self.transfers_group = Adw.PreferencesGroup(title="Transfers",
+                                                    visible=False)
         self._clear_button = Gtk.Button(
             label="Clear", valign=Gtk.Align.CENTER, css_classes=["flat"],
             tooltip_text="Remove finished transfers from this list",
             action_name="win.clear-transfers", visible=False)
         self.transfers_group.set_header_suffix(self._clear_button)
-        self._empty_transfers_status = Adw.StatusPage(
-            icon_name="folder-download-symbolic",
-            title="No Transfers Yet",
-            description="Files you send or receive will show up here.",
-            css_classes=["compact"])
-        self.transfers_group.add(self._empty_transfers_status)
         return self.transfers_group
 
     def update_ble_status(self, ble_status: str) -> None:
@@ -801,14 +851,14 @@ class NearShareWindow(Adw.ApplicationWindow):
         finally:
             self._updating_visibility_switch = False
         name = self.app.service.device_name
+        self.field.set_visible_to_others(visible)
         if visible:
-            subtitle = f"Visible as {name} — nearby devices can send you files"
+            subtitle = f"As {name}"
         else:
-            subtitle = "Hidden — you can still send to nearby devices"
+            subtitle = "Hidden. You can still send, but nobody can send to you."
         self.visibility_row.set_subtitle(_esc(subtitle))
 
     def update_device_name(self, name: str) -> None:
-        self.window_title.set_subtitle(name)
         self.update_visibility(self.visibility_row.get_active())
 
     def _on_visibility_switch_toggled(self, row: Adw.SwitchRow, _pspec) -> None:
@@ -821,90 +871,29 @@ class NearShareWindow(Adw.ApplicationWindow):
     # ------------------------------------------------------------- peers
 
     def update_peers(self, peers: dict[str, Peer]) -> None:
-        self._peers = peers
-        for key in [k for k in self._peer_rows if k not in peers]:
-            self.devices_group.remove(self._peer_rows.pop(key))
-            self._peer_buttons.pop(key, None)
-        for key, peer in peers.items():
-            if key in self._peer_rows:
-                self._update_peer_row(self._peer_rows[key], peer)
+        before = set(self.devices.peers)
+        self.devices.update(peers)
+        self._sync_devices()
+        self._sync_staged_hint()
+        new = [p.device_name for k, p in peers.items() if k not in before]
+        if new and self.is_active():
+            announce(self.field, f"{', '.join(new)} nearby")
+
+    def _sync_devices(self) -> None:
+        """Show on each device what is going on with it."""
+        for key, button in self.devices.buttons.items():
+            row = next((r for r in self._active.values()
+                        if r.device == self.devices.peers[key].device_name),
+                       None)
+            if row is None:
+                button.set_status(None)
+            elif row.done:
+                verb = "Receiving" if row.receiving else "Sending"
+                button.set_status(f"{verb} {row.fraction:.0%}", row.fraction)
             else:
-                self._peer_rows[key] = self._add_peer_row(key, peer)
-        # Any callback at all -- even one that empties the list again --
-        # proves discovery is up and running, so drop the "might still
-        # be warming up" spinner state for good.
-        self._devices_settled = True
-        self._update_devices_empty_state()
-
-    def _update_peer_row(self, row: Adw.ActionRow, peer: Peer) -> None:
-        row.set_title(_esc(peer.device_name))
-        row.set_subtitle(_esc(
-            f"{device_type_name(peer.device_type)} · {peer.host}"))
-
-    def _add_peer_row(self, key: str, peer: Peer) -> Adw.ActionRow:
-        row = Adw.ActionRow(activatable=True)
-        # Device names and the "type · IP" subtitle are arbitrarily long;
-        # without a line cap they push the button off the row at narrow
-        # widths instead of ellipsizing.
-        row.set_title_lines(1)
-        row.set_subtitle_lines(1)
-        self._update_peer_row(row, peer)
-        row.add_prefix(
-            Gtk.Image.new_from_icon_name(device_icon(peer.device_type)))
-        button = Gtk.Button(valign=Gtk.Align.CENTER)
-        button.connect("clicked", lambda _b: self._on_peer_activated(key))
-        row.add_suffix(button)
-        row.set_activatable_widget(button)
-        self._peer_buttons[key] = button
-        self._sync_peer_button(button)
-
-        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
-        drop.connect("drop", self._on_peer_drop, key)
-        drop.connect("enter", self._on_drop_enter, row)
-        drop.connect("leave", self._on_drop_leave, row)
-        row.add_controller(drop)
-
-        self.devices_group.add(row)
-        return row
-
-    def _sync_peer_button(self, button: Gtk.Button) -> None:
-        if self._staged:
-            button.set_label("Send")
-            button.add_css_class("suggested-action")
-            button.set_tooltip_text(
-                f"Send {describe_files(self._staged)} to this device")
-        else:
-            button.set_label("Send Files…")
-            button.remove_css_class("suggested-action")
-            button.set_tooltip_text("Choose files to send to this device")
+                button.set_status("Waiting…", 0.0)
 
     # ------------------------------------------------------- choosing files
-
-    def _on_drop_enter(self, _target: Gtk.DropTarget, _x: float, _y: float,
-                       widget: Gtk.Widget) -> Gdk.DragAction:
-        widget.add_css_class("drop-highlight")
-        return Gdk.DragAction.COPY
-
-    def _on_drop_leave(self, _target: Gtk.DropTarget,
-                       widget: Gtk.Widget) -> None:
-        widget.remove_css_class("drop-highlight")
-
-    def _on_window_drop(self, target: Gtk.DropTarget, value: Any,
-                        _x: float, _y: float) -> bool:
-        target.get_widget().get_child().remove_css_class("drop-highlight")
-        self._stage_paths(_paths_from_drop(value))
-        return True
-
-    def _on_peer_drop(self, _target: Gtk.DropTarget, value: Any,
-                      _x: float, _y: float, key: str) -> bool:
-        row = self._peer_rows.get(key)
-        if row is not None:
-            row.remove_css_class("drop-highlight")
-        files = self._sendable(_paths_from_drop(value))
-        peer = self._peers.get(key)
-        if files and peer is not None:
-            self._start_send(peer, files)
-        return True
 
     def _sendable(self, paths: list[Path]) -> list[Path]:
         """Drop what cannot be sent, telling the user why."""
@@ -917,28 +906,42 @@ class NearShareWindow(Adw.ApplicationWindow):
                 self.toast(f"Couldn't read {describe_files(rejected)}")
         return files
 
-    def _stage_paths(self, paths: list[Path]) -> None:
+    def stage_files(self, paths: list[Path]) -> None:
+        """Have files ready to send. Always waits for a device to be
+        picked, even with a single one around: that one may belong to
+        somebody else."""
         files = self._sendable(paths)
-        if not files:
-            return
-        # With exactly one device in range there is nothing to choose.
-        if len(self._peers) == 1 and not self._staged:
-            self._start_send(next(iter(self._peers.values())), files)
-            return
-        self._set_staged(self._staged + [f for f in files
-                                         if f not in self._staged])
+        if files:
+            self._set_staged(self._staged + [f for f in files
+                                             if f not in self._staged])
 
     def _set_staged(self, files: list[Path]) -> None:
         self._staged = files
-        if files:
-            size = human_size(total_size(files))
-            where = ("Choose a device below" if self._peers
-                     else "Waiting for a device to appear")
-            self.staged_banner.set_title(
-                f"{count_files(len(files))} ready ({size}) — {where}")
-        self.staged_banner.set_revealed(bool(files))
-        for button in self._peer_buttons.values():
-            self._sync_peer_button(button)
+        self.devices.set_files(files)
+        self._sync_staged_hint()
+
+    def _sync_staged_hint(self) -> None:
+        self.tray.set_files(self._staged,
+                            "pick a device" if self.devices.peers
+                            else "waiting for a device")
+
+    def _paste_files(self) -> None:
+        clipboard = self.get_clipboard()
+        if not clipboard.get_formats().contain_gtype(Gdk.FileList):
+            self.toast("Copy some files first, then paste them here")
+            return
+
+        def after(source: Gdk.Clipboard, result: Gio.AsyncResult) -> None:
+            try:
+                value = source.read_value_finish(result)
+            except GLib.Error as exc:
+                self.toast(f"Couldn't paste: {exc.message}")
+                return
+            self.stage_files([Path(f.get_path()) for f in value.get_files()
+                              if f.get_path()])
+
+        clipboard.read_value_async(Gdk.FileList, GLib.PRIORITY_DEFAULT, None,
+                                   after)
 
     def _choose_files(self, title: str,
                       on_files: Callable[[list[Path]], None]) -> None:
@@ -957,14 +960,14 @@ class NearShareWindow(Adw.ApplicationWindow):
         dialog.open_multiple(self, None, on_chosen)
 
     def _choose_files_to_stage(self) -> None:
-        self._choose_files("Choose Files to Send", self._stage_paths)
+        self._choose_files("Choose Files to Send", self.stage_files)
 
     def _on_peer_activated(self, key: str) -> None:
-        peer = self._peers.get(key)
+        peer = self.devices.peers.get(key)
         if peer is None:
             return  # peer vanished between click and callback
         if self._staged:
-            files, self._staged = self._staged, []
+            files = self._staged
             self._set_staged([])
             self._start_send(peer, files)
             return
@@ -973,7 +976,7 @@ class NearShareWindow(Adw.ApplicationWindow):
             lambda paths: self._send_chosen(key, paths))
 
     def _send_chosen(self, key: str, paths: list[Path]) -> None:
-        peer = self._peers.get(key)
+        peer = self.devices.peers.get(key)
         files = self._sendable(paths)
         if not files:
             return
@@ -983,271 +986,298 @@ class NearShareWindow(Adw.ApplicationWindow):
             self._set_staged(files)
             self.toast("That device is no longer nearby")
             return
+        if files == self._staged:
+            self._set_staged([])  # dragged from the tray onto the device
         self._start_send(peer, files)
 
     def _start_send(self, peer: Peer, files: list[Path]) -> None:
-        key = (peer.device_name, "send")
-        if key in self._active:
-            self.toast(f"Already sending to {peer.device_name}")
+        if any(not r.receiving and r.device == peer.device_name
+               for r in self._active.values()):
+            self._set_staged(files)
+            self.toast(f"Still sending to {peer.device_name}")
             return
-        row = self._new_active_row(
-            key, f"Sending to {peer.device_name}", total_size(files),
-            "document-send-symbolic", describe_files(files))
-        row.set_waiting_text(f"{row.detail} · Connecting…")
+        session = self.app.service.new_session_id()
+
+        def retry(row: _TransferRow) -> None:
+            # The same device may be back under another address by now.
+            now = next((p for p in self.devices.peers.values()
+                        if p.device_name == peer.device_name), None)
+            if now is None:
+                self.toast(f"{peer.device_name} is no longer nearby")
+                return
+            still_there = self._sendable(files)
+            if still_there:
+                self._remove_row(row)
+                self._start_send(now, still_there)
+
+        self._add_row(session, _TransferRow(
+            self.transfers_group, peer.device_name, False,
+            [f.name for f in files], total_size(files),
+            lambda _r: self._cancel(session), self._remove_row, retry,
+            peer.device_type))
 
         def after(_result, exc: BaseException | None) -> None:
-            # Success/failure UI is normally driven by the service's
-            # Events callbacks (on_complete/on_error), which fire from
-            # inside OutboundConnection.run() before it re-raises. This
-            # is a backstop for exceptions raised outside that path
-            # (a refused connection, an unreadable file).
-            if exc is not None and not row.finished:
-                self._active.pop(key, None)
-                row.mark_error(str(exc) or type(exc).__name__)
-                self._retire_row(row)
+            # Normally the service's Events callbacks have reported the
+            # outcome; this is a backstop for anything outside that path.
+            if exc is not None and session in self._active:
+                self.on_transfer_error(session, peer.device_name,
+                                       describe_error(exc))
 
         self.app.asyncio_thread.run_coroutine(
-            self.app.service.send_files(peer, files), after)
+            self.app.service.send_files(peer, files, session), after)
 
-    def on_pin(self, device: str, pin: str) -> None:
+    def on_pin(self, session: str, device: str, pin: str) -> None:
         """An outgoing connection finished its key exchange: show the PIN
         the other person is being asked to check."""
-        row = self._active.get((device, "send"))
-        if row is None:
-            found = self._find_active_row(device)
-            row = found[1] if found and found[0][1] == "send" else None
+        row = self._active.get(session)
         if row is not None:
-            row.set_waiting_text(
-                f"{row.detail} · PIN {pin} · Waiting for {device} to accept")
+            row.set_waiting_text(f"PIN {pin} · Waiting for the other side")
+            self._pins[session] = (pin, device)
+            self._sync_pin()
+
+    def _sync_pin(self) -> None:
+        if self._pins:
+            self.tray.show_pin(*list(self._pins.values())[-1])
+        elif self.tray.pin_shown:
+            self.tray.hide_pin()
 
     # --------------------------------------------------------- transfers
 
-    def _new_active_row(self, key: tuple[str, str], title: str,
-                        total: int, icon_name: str,
-                        detail: str = "") -> _TransferRow:
-        """Create (replacing any stale row already at `key`) the active
-        row for a freshly-started session and register it."""
-        self._empty_transfers_status.set_visible(False)
-        old = self._active.pop(key, None)
-        if old is not None:
-            old.remove()
+    def _add_row(self, session: str, row: _TransferRow) -> None:
+        self._active[session] = row
+        self._sync_transfers()
 
-        def on_remove(row: _TransferRow) -> None:
-            if row in self._completed:
-                self._completed.remove(row)
-            row.remove()
-            self._update_empty_transfers_visibility()
+    def _cancel(self, session: str) -> None:
+        row = self._active.get(session)
+        if row is None:
+            return
+        self.app.progress.drop(session)
+        self.app.asyncio_thread.loop.call_soon_threadsafe(
+            self.app.service.cancel_session, session)
+        row.mark_cancelled()
+        self._retire(session)
 
-        def on_cancel(row: _TransferRow) -> None:
-            if self._active.get(key) is row:
-                del self._active[key]
-            self.app.progress.drop(key[0])
-            loop = self.app.asyncio_thread.loop
-            loop.call_soon_threadsafe(
-                self.app.service.cancel_transfer, key[0], key[1])
-            row.mark_cancelled()
-            self._retire_row(row)
-
-        row = _TransferRow(self.transfers_group, title, total, on_remove,
-                           icon_name=icon_name, on_cancel=on_cancel,
-                           detail=detail)
-        self._active[key] = row
-        return row
-
-    def _retire_row(self, row: _TransferRow) -> None:
-        """Move a finished row from _active into the capped _completed
-        list (removing its widget once the cap is exceeded)."""
-        self._completed.append(row)
+    def _retire(self, session: str) -> None:
+        """Move a finished transfer to the capped list of old ones."""
+        self._completed.append(self._active.pop(session))
         while len(self._completed) > 5:
             self._completed.pop(0).remove()
-        self._update_empty_transfers_visibility()
+        if self._pins.pop(session, None):
+            self._sync_pin()
+        self._sync_transfers()
+
+    def _remove_row(self, row: _TransferRow) -> None:
+        self._completed.remove(row)
+        row.remove()
+        self._sync_transfers()
 
     def _clear_finished(self) -> None:
         for row in self._completed:
             row.remove()
         self._completed.clear()
-        self._update_empty_transfers_visibility()
+        self._sync_transfers()
 
-    def _update_empty_transfers_visibility(self) -> None:
-        self._empty_transfers_status.set_visible(
-            not self._active and not self._completed)
+    def _sync_transfers(self) -> None:
+        self.transfers_group.set_visible(
+            bool(self._active or self._completed))
         self._clear_button.set_visible(bool(self._completed))
+        self._sync_devices()
 
-    def _find_active_row(
-            self, device: str) -> tuple[tuple[str, str], _TransferRow] | None:
-        """Events callbacks only carry a device name, not a direction, so
-        match it back to whichever active session is at (device,
-        "receive") or (device, "send")."""
-        for direction in ("receive", "send"):
-            key = (device, direction)
-            row = self._active.get(key)
-            if row is not None:
-                return key, row
-        # Outbound connections fall back to "Unknown device" until the
-        # handshake sets peer_name from the mDNS-discovered name we
-        # passed in (core/connection.py); if that hasn't landed yet and
-        # there's exactly one active send, it's almost certainly this
-        # one.
-        # Only for that placeholder name: a real name that matches no
-        # row belongs to some other session (a text-only receive, say),
-        # and must not be pinned on an unrelated send.
-        sends = [(k, r) for k, r in self._active.items() if k[1] == "send"]
-        if device == "Unknown device" and len(sends) == 1:
-            return sends[0]
-        return None
+    def on_progress(self, session: str, done: int, total: int) -> None:
+        row = self._active.get(session)
+        if row is None:
+            return
+        row.update_progress(done, total)
+        if self._pins.pop(session, None):
+            self._sync_pin()  # accepted: the PIN has done its work
+        self._sync_devices()
 
-    def on_progress(self, device: str, done: int, total: int) -> None:
-        found = self._find_active_row(device)
-        if found is not None:
-            found[1].update_progress(done, total)
-
-    def on_transfer_complete(self, device: str, paths: list[Path]) -> None:
-        found = self._find_active_row(device)
-        received = True
-        folder = None
-        if found is not None:
-            key, row = found
-            del self._active[key]
-            received = key[1] == "receive"
-            folder = paths[0].parent if received and paths else None
-            row.mark_complete(folder, len(paths))
-            self._retire_row(row)
-        elif not paths:
+    def on_transfer_complete(self, session: str, device: str,
+                             paths: list[Path]) -> None:
+        row = self._active.get(session)
+        if row is None:
             return  # a text-only transfer: show_text already told the user
+        row.mark_complete(paths)
+        self._retire(session)
         summary = (f"Received {count_files(len(paths))} from {device}"
-                   if received else
+                   if row.receiving else
                    f"Sent {count_files(len(paths))} to {device}")
-        toast = Adw.Toast.new(summary)
-        if folder is not None:
-            toast.set_button_label("Show")
-            toast.connect("button-clicked", lambda _t: _open_folder(folder))
-        self.toast_overlay.add_toast(toast)
+        announce(self, summary)
         # The window is usually hidden or behind something else when a
         # phone finishes sending: say so where it will be seen.
         if not self.is_active():
             notification = Gio.Notification.new(summary)
-            if folder is not None:
-                notification.set_body(f"Saved to {folder}")
+            if row.receiving and paths:
+                notification.set_body(f"Saved to {paths[0].parent}")
                 notification.add_button_with_target(
                     "Show in Files", "app.open-folder",
-                    GLib.Variant("s", str(folder)))
+                    GLib.Variant("s", str(paths[0].parent)))
             notification.set_default_action("app.present")
             self.app.send_notification("transfer-finished", notification)
 
-    def on_transfer_error(self, device: str, message: str) -> None:
+    def on_transfer_error(self, session: str, device: str,
+                          message: str) -> None:
         # The sender gave up (or the link dropped) while its request was
         # still waiting for an answer: an Accept would go nowhere.
-        for req_id, (request, _set, dialog) in list(self._requests.items()):
-            if request.device_name == device:
-                self._finish_request(req_id, False)
-                dialog.force_close()
-        found = self._find_active_row(device)
-        if found is not None:
-            key, row = found
-            del self._active[key]
+        entry = self._requests.get(session)
+        if entry is not None:
+            self._finish_request(session, False)
+            entry[2].force_close()
+            self.toast(f"{device}: {message}")
+        row = self._active.get(session)
+        if row is not None:
             row.mark_error(message)
-            self._retire_row(row)
-        self.toast(f"Transfer with {device} failed: {message}")
+            self._retire(session)
+            announce(self, f"{device}: {message}")
+        # Anything else is a connection that never got as far as asking.
+        # Reporting those would let anybody on the network put messages on
+        # this screen.
 
     # ---------------------------------------------------- incoming request
 
-    def show_transfer_request(self, request: TransferRequest,
+    def show_transfer_request(self, session: str, request: TransferRequest,
                               set_result: Callable[[bool], None]) -> None:
         """Runs on the GTK thread (see app.py's Events wiring: the async
         core callback marshals here via idle()). `set_result(bool)` is
         the thread-safe setter from bridge_future_to_asyncio that resumes
         the awaiting coroutine on the asyncio thread."""
-        req_id = str(next(self._request_ids))
-        count = len(request.files)
         device = request.device_name
-        if count:
-            names = describe_files([Path(f.name) for f in request.files])
-            body = (f"{names} ({human_size(request.total_size)})"
-                    if count <= 2 else
-                    f"{count_files(count)}, {human_size(request.total_size)}"
-                    f" — {names}")
-        else:
-            body = "A piece of text"
-        if request.text_preview and count:
-            body += f"\nWith text: “{request.text_preview}”"
-        elif request.text_preview:
-            body = f"“{request.text_preview}”"
-
-        dialog = Adw.AlertDialog.new(f"{device} Wants to Share", body)
-        pin_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
-                          margin_top=6)
-        pin_box.append(Gtk.Label(label=request.pin,
-                                 css_classes=["pin-display"]))
-        pin_box.append(Gtk.Label(
-            label=f"Accept only if {device} shows the same PIN",
-            wrap=True, justify=Gtk.Justification.CENTER,
-            css_classes=["caption", "dim-label"]))
-        dialog.set_extra_child(pin_box)
+        dialog = Adw.AlertDialog.new(f"{device} wants to send you something",
+                                     None)
+        dialog.set_extra_child(self._request_details(request))
         dialog.add_response("decline", "Decline")
         dialog.add_response("accept", "Accept")
         dialog.set_response_appearance(
             "accept", Adw.ResponseAppearance.SUGGESTED)
-        dialog.set_default_response("accept")
+        # This dialog appears when somebody else wants it to, so a key
+        # press or click meant for something else must not accept.
+        dialog.set_default_response("decline")
         dialog.set_close_response("decline")
-        self._requests[req_id] = (request, set_result, dialog)
+        dialog.set_response_enabled("accept", False)
+
+        def enable() -> bool:
+            if session in self._requests:
+                dialog.set_response_enabled("accept", True)
+            return False
+
+        GLib.timeout_add(ACCEPT_DELAY_MS, enable)
+        self._requests[session] = (request, set_result, dialog)
 
         def on_response(source: Adw.AlertDialog, result: Gio.AsyncResult) -> None:
-            self._finish_request(req_id, source.choose_finish(result) == "accept")
+            self._finish_request(session,
+                                 source.choose_finish(result) == "accept")
 
         # Someone is waiting on the other device: bring the window up so
         # the PIN is on screen. Where the compositor refuses to raise a
         # window on its own, the notification's buttons answer instead.
         self.present()
         dialog.choose(self, None, on_response)
-        self._notify_incoming(req_id, request)
+        self._notify_incoming(session, request)
 
-    def _finish_request(self, req_id: str, accepted: bool) -> None:
-        entry = self._requests.pop(req_id, None)
+    def _request_details(self, request: TransferRequest) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        kind = next((p.device_type for p in self.devices.peers.values()
+                     if p.device_name == request.device_name), 0)
+        box.append(Badge(request.device_name, kind, size=52))
+        box.append(PinDisplay(request.pin))
+        box.append(Gtk.Label(
+            label="Accept only if the other device shows the same PIN.",
+            wrap=True, justify=Gtk.Justification.CENTER, max_width_chars=32,
+            css_classes=["caption"]))
+
+        contents = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE,
+                               css_classes=["boxed-list"], margin_top=4)
+        shown = 3 if len(request.files) > 4 else 4
+        for offer in request.files[:shown]:
+            contents.append(self._request_row(
+                Gtk.Image.new_from_gicon(file_icon(offer.name)), offer.name,
+                human_size(offer.size)))
+        rest = request.files[shown:]
+        if rest:
+            contents.append(self._request_row(
+                None, f"and {len(rest)} more",
+                human_size(sum(f.size for f in rest))))
+        if request.text_preview or not request.files:
+            contents.append(self._request_row(
+                Gtk.Image.new_from_icon_name("text-x-generic-symbolic"),
+                request.text_preview or "A piece of text", ""))
+        box.append(contents)
+        if len(request.files) > 1:
+            box.append(Gtk.Label(
+                label=f"{count_files(len(request.files))}, "
+                      f"{human_size(request.total_size)}",
+                css_classes=["caption", "dim-label"]))
+        return box
+
+    @staticmethod
+    def _request_row(image: Gtk.Image | None, name: str,
+                     size: str) -> Gtk.Widget:
+        line = Gtk.Box(spacing=8, margin_top=7, margin_bottom=7,
+                       margin_start=10, margin_end=10)
+        if image is not None:
+            line.append(image)
+        # Cut in the middle: the end of a file name says what it is.
+        line.append(Gtk.Label(label=name, xalign=0, hexpand=True,
+                              ellipsize=Pango.EllipsizeMode.MIDDLE,
+                              max_width_chars=24, tooltip_text=name))
+        line.append(Gtk.Label(label=size, css_classes=["caption", "dim-label"]))
+        return Gtk.ListBoxRow(child=line, activatable=False)
+
+    def _finish_request(self, session: str, accepted: bool) -> None:
+        entry = self._requests.pop(session, None)
         if entry is None:
             return  # already answered from the other place
         request, set_result, _dialog = entry
-        self.app.withdraw_notification(f"transfer-request-{req_id}")
+        self.app.withdraw_notification(f"transfer-request-{session}")
+        self._answer_tokens = {t: s for t, s in self._answer_tokens.items()
+                               if s != session}
         if accepted and request.files:
-            names = describe_files([Path(f.name) for f in request.files])
-            row = self._new_active_row(
-                (request.device_name, "receive"),
-                f"Receiving from {request.device_name}",
-                request.total_size, "folder-download-symbolic", names)
-            row.set_waiting_text(f"{names} · Starting…")
+            kind = next((p.device_type for p in self.devices.peers.values()
+                         if p.device_name == request.device_name), 0)
+            self._add_row(session, _TransferRow(
+                self.transfers_group, request.device_name, True,
+                [f.name for f in request.files], request.total_size,
+                lambda _r: self._cancel(session), self._remove_row,
+                device_type=kind))
         set_result(accepted)
 
-    def answer_request(self, req_id: str, accepted: bool) -> None:
+    def answer_request(self, token: str, accepted: bool) -> None:
         """Accept/Decline pressed on the notification rather than in the
         dialog: resolve the request and take the dialog down."""
-        entry = self._requests.get(req_id)
+        session = self._answer_tokens.pop(token, None)
+        entry = self._requests.get(session) if session else None
         if entry is None:
             return
-        self._finish_request(req_id, accepted)
+        self._finish_request(session, accepted)
         entry[2].force_close()
 
-    def _notify_incoming(self, req_id: str, request: TransferRequest) -> None:
+    def _notify_incoming(self, session: str, request: TransferRequest) -> None:
         """Desktop notification so the request can be seen and answered
         even if the window is hidden or behind another one."""
         count = len(request.files)
         what = count_files(count) if count else "text"
         notification = Gio.Notification.new(
             f"{request.device_name} wants to share {what}")
-        notification.set_body(f"PIN {request.pin} — accept only if it "
-                              "matches the other device")
+        notification.set_body(f"PIN {request.pin}. Accept only if the other "
+                              "device shows the same.")
         notification.set_priority(Gio.NotificationPriority.URGENT)
         notification.set_default_action("app.present")
-        notification.add_button_with_target(
-            "Accept", "app.respond-transfer",
-            GLib.Variant("s", f"accept:{req_id}"))
-        notification.add_button_with_target(
-            "Decline", "app.respond-transfer",
-            GLib.Variant("s", f"decline:{req_id}"))
-        self.app.send_notification(f"transfer-request-{req_id}", notification)
+        # The buttons are D-Bus actions other programs can see. A random
+        # token means only the notification itself can answer.
+        token = secrets.token_hex(16)
+        self._answer_tokens[token] = session
+        for label, verb in (("Accept", "accept"), ("Decline", "decline")):
+            notification.add_button_with_target(
+                label, "app.respond-transfer",
+                GLib.Variant("s", f"{verb}:{token}"))
+        self.app.send_notification(f"transfer-request-{session}", notification)
 
     # ------------------------------------------------------------- text
 
     def show_text(self, device: str, text: str) -> None:
         dialog = Adw.AlertDialog.new(f"Text from {device}", "")
+        # GTK's text cannot hold NUL, and ends at the first one.
+        text = text.replace("\0", "")
         buffer = Gtk.TextBuffer(text=text)
         text_view = Gtk.TextView(
             buffer=buffer, editable=False, cursor_visible=False,
@@ -1349,7 +1379,9 @@ class NearShareWindow(Adw.ApplicationWindow):
     # -------------------------------------------------------------- misc
 
     def toast(self, message: str) -> None:
-        self.toast_overlay.add_toast(Adw.Toast.new(message))
+        # Messages carry device and file names, which are not markup.
+        self.toast_overlay.add_toast(Adw.Toast(title=message,
+                                               use_markup=False))
 
 
 class PreferencesDialog(Adw.PreferencesDialog):
@@ -1409,7 +1441,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
             return
         prefs.set_device_name(name)
         self.app.rename_device(name)
-        self.add_toast(Adw.Toast.new(f"Now visible as {name}"))
+        self.add_toast(Adw.Toast(title=f"Now visible as {name}",
+                                 use_markup=False))
 
     def _on_name_reset(self, _button: Gtk.Button | None) -> None:
         name = default_device_name()
@@ -1453,7 +1486,8 @@ class PreferencesDialog(Adw.PreferencesDialog):
         try:
             autostart.set_enabled(row.get_active())
         except OSError as exc:
-            self.add_toast(Adw.Toast.new(f"Couldn't change that: {exc}"))
+            self.add_toast(Adw.Toast(title=f"Couldn't change that: {exc}",
+                                     use_markup=False))
 
 
 class NearShareApplication(Adw.Application):
@@ -1464,7 +1498,7 @@ class NearShareApplication(Adw.Application):
 
     def __init__(self) -> None:
         super().__init__(application_id=BUS_ID,
-                         flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+                         flags=Gio.ApplicationFlags.HANDLES_OPEN)
         self.asyncio_thread = AsyncioThread()
         self.hotspot = Hotspot()
         self.service: NearShareService | None = None
@@ -1501,6 +1535,8 @@ class NearShareApplication(Adw.Application):
         self.set_accels_for_action("app.quit", ["<primary>q"])
         self.set_accels_for_action("app.preferences", ["<primary>comma"])
         self.set_accels_for_action("win.send-files", ["<primary>o"])
+        self.set_accels_for_action("win.look-again", ["<primary>r", "F5"])
+        self.set_accels_for_action("window.close", ["<primary>w"])
 
     def do_handle_local_options(self, options: GLib.VariantDict) -> int:
         if options.contains("version"):
@@ -1524,27 +1560,10 @@ class NearShareApplication(Adw.Application):
         Adw.Application.do_startup(self)
         self.asyncio_thread.start()
 
-        events = Events(
-            on_transfer_request=self._on_transfer_request,
-            on_progress=lambda dev, done, total: self.progress.push(
-                dev, (done, total)),
-            on_complete=lambda dev, paths: (
-                self.progress.drop(dev),
-                idle(self._with_window(
-                    lambda w: w.on_transfer_complete(dev, paths)))),
-            on_error=lambda dev, err: (
-                self.progress.drop(dev),
-                idle(self._with_window(
-                    lambda w: w.on_transfer_error(dev, err)))),
-            on_text=lambda dev, text: idle(
-                self._with_window(lambda w: w.show_text(dev, text))),
-            on_pin=lambda dev, pin: idle(
-                self._with_window(lambda w: w.on_pin(dev, pin))),
-        )
         self.service = NearShareService(
             device_name=prefs.device_name(),
-            download_dir=prefs.download_dir(),
-            events=events)
+            download_dir=prefs.download_dir())
+        self.service.events_for = self._events_for
         self.service.on_visibility_changed = lambda visible: idle(
             self._with_window(lambda w: w.update_visibility(visible)))
         self.service.on_peers_changed = lambda peers: idle(
@@ -1556,7 +1575,7 @@ class NearShareApplication(Adw.Application):
                 log.error("service failed to start: %s", exc)
                 idle(self._with_window(lambda w: (
                     w.update_visibility(False),
-                    w.toast(f"NearShare couldn't start: {exc}"))))
+                    w.toast(f"NearShare couldn't start: {describe_error(exc)}"))))
                 return
             idle(self._with_window(
                 lambda w: w.update_ble_status(self.service.ble_status)))
@@ -1568,12 +1587,41 @@ class NearShareApplication(Adw.Application):
         # serving the control socket for the CLI regardless).
         self.hold()
 
+    def _events_for(self, session: str) -> Events:
+        """The core's callbacks for one transfer, brought to this thread."""
+        def finished(method: str, device: str, value: Any) -> None:
+            self.progress.drop(session)
+            idle(self._with_window(
+                lambda w: getattr(w, method)(session, device, value)))
+
+        return Events(
+            on_transfer_request=lambda request: self._on_transfer_request(
+                session, request),
+            on_progress=lambda _dev, done, total: self.progress.push(
+                session, (done, total)),
+            on_complete=lambda dev, paths: finished(
+                "on_transfer_complete", dev, paths),
+            on_error=lambda dev, err: finished("on_transfer_error", dev, err),
+            on_text=lambda dev, text: idle(
+                self._with_window(lambda w: w.show_text(dev, text))),
+            on_pin=lambda dev, pin: idle(
+                self._with_window(lambda w: w.on_pin(session, dev, pin))))
+
+    def do_open(self, files: list[Gio.File], _n_files: int,
+                _hint: str) -> None:
+        """`nearshare gui FILE...`, "Open With", or a drop on the icon."""
+        self._start_hidden = False
+        self.activate()
+        paths = [Path(f.get_path()) for f in files if f.get_path()]
+        if paths:
+            self.window.stage_files(paths)
+
     def do_activate(self) -> None:
         # Icon association on GNOME/Wayland comes from the .desktop file
         # matching APP_ID; the explicit default covers X11 and non-GNOME.
         Gtk.Window.set_default_icon_name(APP_ID)
         if self.window is None:
-            _install_css()
+            install_css()
             self.window = NearShareWindow(self)
         if self._start_hidden:
             # Started at login: the window exists, so an incoming
@@ -1620,7 +1668,7 @@ class NearShareApplication(Adw.Application):
         self.activate()
         if os.environ.get("SNAP"):
             build = f"snap (revision {os.environ.get('SNAP_REVISION', '?')})"
-        elif Path("/.flatpak-info").exists():
+        elif cli._in_flatpak():
             build = "Flatpak"
         else:
             build = cli._install_layout()
@@ -1655,15 +1703,15 @@ class NearShareApplication(Adw.Application):
 
     def _on_respond_transfer(self, _action: Gio.SimpleAction,
                              target: GLib.Variant) -> None:
-        verb, _, req_id = target.get_string().partition(":")
+        verb, _, token = target.get_string().partition(":")
         if self.window is not None:
-            self.window.answer_request(req_id, verb == "accept")
+            self.window.answer_request(token, verb == "accept")
 
     # ---------------------------------------------------- event dispatch
 
-    def _deliver_progress(self, device: str, value: tuple[int, int]) -> None:
+    def _deliver_progress(self, session: str, value: tuple[int, int]) -> None:
         if self.window is not None:
-            self.window.on_progress(device, *value)
+            self.window.on_progress(session, *value)
 
     def _with_window(self, fn):
         """Wrap a window-method call so callbacks that fire before any
@@ -1674,14 +1722,15 @@ class NearShareApplication(Adw.Application):
                 fn(self.window)
         return call
 
-    async def _on_transfer_request(self, request: TransferRequest) -> bool:
+    async def _on_transfer_request(self, session: str,
+                                   request: TransferRequest) -> bool:
         """Awaited on the asyncio thread inside InboundConnection; must
         not return until the user (on the GTK thread) responds. See
         asyncio_glue.bridge_future_to_asyncio for how the two threads
         meet."""
         future, set_result = bridge_future_to_asyncio(self.asyncio_thread.loop)
         idle(self._with_window(
-            lambda w: w.show_transfer_request(request, set_result)))
+            lambda w: w.show_transfer_request(session, request, set_result)))
         if self.window is None:
             # No window yet (the service started before activation):
             # there's no dialog to drive a decision, so decline rather

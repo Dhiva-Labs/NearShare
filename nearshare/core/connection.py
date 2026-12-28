@@ -68,6 +68,8 @@ ANSWER_TIMEOUT = 60.0
 CONNECT_TIMEOUT = 15.0
 # Saying goodbye must not wait for a peer that stopped reading.
 CLOSE_TIMEOUT = 3.0
+# And then this long for the other side to close first.
+HANGUP_TIMEOUT = 1.0
 # How long a sender stays on the line after its last byte.
 WRAPUP_TIMEOUT = 15.0
 MAX_FILES_PER_TRANSFER = 5000
@@ -430,7 +432,7 @@ class _ConnectionBase:
                 frame.v1.type = ow.V1Frame.DISCONNECTION
                 await asyncio.wait_for(self._send_encrypted(frame),
                                        CLOSE_TIMEOUT)
-                await asyncio.wait_for(self._until_hung_up(), CLOSE_TIMEOUT)
+                await asyncio.wait_for(self._until_hung_up(), HANGUP_TIMEOUT)
         except (OSError, asyncio.TimeoutError):
             pass
         try:

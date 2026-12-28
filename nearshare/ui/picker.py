@@ -86,18 +86,21 @@ import gi  # noqa: E402
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+gi.require_version("Pango", "1.0")
+from gi.repository import Adw, Gio, GLib, Gtk, Pango  # noqa: E402
 
-from ..core.connection import Events, OutboundConnection  # noqa: E402
+from ..core.connection import (Events, OutboundConnection,  # noqa: E402
+                               describe_error)
 from ..core.mdns import Peer  # noqa: E402
 from ..core.service import (NearShareService, control_socket_path,  # noqa: E402
                             default_device_name)
 from . import prefs  # noqa: E402
 from .style import APP_ID, install_css  # noqa: E402
 from .asyncio_glue import AsyncioThread, Coalescer, idle  # noqa: E402
-from .fmt import (count_files, describe_files, device_icon,  # noqa: E402
-                  device_type_name, human_duration, human_size, human_speed,
-                  split_sendable, total_size)
+from .fmt import (count_files, human_duration,  # noqa: E402
+                  human_size, human_speed, split_sendable, total_size)
+from .nearby import (Badge, DeviceList, NearbyField,  # noqa: E402
+                     PinDisplay, Tray, announce, empty_state, settle)
 
 log = logging.getLogger("nearshare.ui.picker")
 
@@ -126,7 +129,7 @@ def _control_request(req: dict[str, Any],
                 break
             buf += chunk
         return json.loads(buf) if buf else {"error": "empty response"}
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         return {"error": str(exc)}
     finally:
         sock.close()
@@ -149,12 +152,11 @@ class PickerWindow(Adw.ApplicationWindow):
                 files: list[Path]) -> None:
         super().__init__(application=application,
                          title="Send with NearShare",
-                         default_width=420, default_height=520,
-                         width_request=340, height_request=380)
+                         default_width=440, default_height=520,
+                         width_request=360, height_request=400)
         self.app = application
         self.files, self.rejected = split_sendable(files)
         self.total = total_size(self.files)
-        self._peer_rows: dict[str, Adw.ActionRow] = {}
         self._started_at = 0.0
         self._build_ui()
 
@@ -165,9 +167,8 @@ class PickerWindow(Adw.ApplicationWindow):
         self.set_content(toolbar_view)
         count = len(self.files)
         self.window_title = Adw.WindowTitle(
-            title="Send with NearShare",
-            subtitle=(f"{describe_files(self.files)} · "
-                      f"{human_size(self.total)}" if count else ""))
+            title=(f"Send {count_files(count)}" if count
+                   else "Send with NearShare"))
         toolbar_view.add_top_bar(Adw.HeaderBar(title_widget=self.window_title))
 
         self.stack = Gtk.Stack(vexpand=True,
@@ -203,23 +204,42 @@ class PickerWindow(Adw.ApplicationWindow):
         return page
 
     def _build_peers_page(self) -> Gtk.Widget:
-        page = Adw.PreferencesPage()
-        self.peers_group = Adw.PreferencesGroup(title="Nearby devices")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                      margin_start=12, margin_end=12, margin_bottom=6)
         if self.rejected:
-            self.peers_group.set_description(
-                f"{count_files(len(self.rejected))} skipped — folders "
-                "can't be sent.")
-        self._searching = Adw.StatusPage(
-            title="Looking for Nearby Devices…",
-            description="On the other device, open Quick Share and keep "
-                        "it on screen.",
-            css_classes=["compact"])
-        spinner = Gtk.Spinner(spinning=True, halign=Gtk.Align.CENTER)
-        spinner.set_size_request(32, 32)
-        self._searching.set_child(spinner)
-        self.peers_group.add(self._searching)
-        page.add(self.peers_group)
-        return page
+            box.append(Gtk.Label(
+                label=f"{count_files(len(self.rejected))} left out: folders "
+                      "can't be sent.", wrap=True, margin_top=6,
+                justify=Gtk.Justification.CENTER, css_classes=["warning"]))
+        tray = Tray(None, None)
+        tray.set_files(self.files, "pick a device")
+        self.field = NearbyField(tray)
+        self.field.set_vexpand(True)
+        placeholder, self._set_searching = empty_state(self._look_again)
+        self.field.set_placeholder(placeholder)
+        self.devices = DeviceList(self.field, self._on_device_clicked, None)
+        self.devices.set_files(self.files)
+        self._lost = Gtk.Label(
+            label="The running NearShare app stopped responding. Close this "
+                  "window and try again.", wrap=True, visible=False,
+            justify=Gtk.Justification.CENTER, css_classes=["error"])
+        box.append(self._lost)
+        box.append(self.field)
+        self._settling = settle(6, self._on_settled)
+        return Gtk.ScrolledWindow(child=box,
+                                  hscrollbar_policy=Gtk.PolicyType.NEVER)
+
+    def _on_settled(self) -> None:
+        self._settling = 0
+        self._set_searching(False)
+
+    def _look_again(self) -> None:
+        if self._settling:
+            return
+        self._set_searching(True)
+        self.field.ping(times=3)
+        self._settling = settle(6, self._on_settled)
+        self.app.look_again()
 
     def _build_progress_page(self) -> Gtk.Widget:
         clamp = Adw.Clamp(maximum_size=340, valign=Gtk.Align.CENTER,
@@ -227,13 +247,13 @@ class PickerWindow(Adw.ApplicationWindow):
                           margin_end=24)
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         clamp.set_child(box)
-        self.result_icon = Gtk.Image(pixel_size=64, visible=False,
-                                     margin_bottom=6)
-        self.progress_title = Gtk.Label(css_classes=["title-3"], wrap=True,
-                                        justify=Gtk.Justification.CENTER)
-        self.pin_label = Gtk.Label(css_classes=["pin-display"],
-                                   visible=False)
-        self.progress_bar = Gtk.ProgressBar()
+        self.badge = Badge("", 0, size=88)
+        self.progress_title = Gtk.Label(
+            css_classes=["title-3"], wrap=True, lines=2,
+            wrap_mode=Pango.WrapMode.WORD_CHAR,
+            ellipsize=Pango.EllipsizeMode.END,
+            justify=Gtk.Justification.CENTER)
+        self.pin_display = PinDisplay()
         self.result_label = Gtk.Label(wrap=True,
                                       justify=Gtk.Justification.CENTER,
                                       css_classes=["dim-label"])
@@ -251,66 +271,38 @@ class PickerWindow(Adw.ApplicationWindow):
         for button in (self.cancel_button, self.back_button,
                        self.close_button):
             buttons.append(button)
-        for widget in (self.result_icon, self.progress_title, self.pin_label,
-                       self.progress_bar, self.result_label, buttons):
+        for widget in (self.badge, self.progress_title, self.pin_display,
+                       self.result_label, buttons):
             box.append(widget)
         return clamp
 
     # ------------------------------------------------------------- peers
 
     def update_peers(self, peers: dict[str, Peer]) -> None:
-        if self._sending():
-            return  # don't reshuffle the list mid-send
-        for key in [k for k in self._peer_rows if k not in peers]:
-            self.peers_group.remove(self._peer_rows.pop(key))
-        for key, peer in peers.items():
-            if key in self._peer_rows:
-                self._update_peer_row(self._peer_rows[key], peer)
-            else:
-                self._peer_rows[key] = self._add_peer_row(peer)
-        self._searching.set_visible(not peers)
+        self._lost.set_visible(False)
+        if not self._sending():  # don't reshuffle the devices mid-send
+            self.devices.update(peers)
 
     def _sending(self) -> bool:
         return self.stack.get_visible_child_name() == "progress"
 
-    def _update_peer_row(self, row: Adw.ActionRow, peer: Peer) -> None:
-        row.set_title(GLib.markup_escape_text(peer.device_name))
-        row.set_subtitle(GLib.markup_escape_text(
-            f"{device_type_name(peer.device_type)} · {peer.host}"))
-
-    def _add_peer_row(self, peer: Peer) -> Adw.ActionRow:
-        # The whole row is the button: this dialog exists to pick one
-        # device, so a separate Send button per row was a smaller target
-        # for the same action.
-        row = Adw.ActionRow(activatable=True)
-        row.set_title_lines(1)
-        row.set_subtitle_lines(1)
-        self._update_peer_row(row, peer)
-        row.add_prefix(
-            Gtk.Image.new_from_icon_name(device_icon(peer.device_type)))
-        row.add_suffix(Gtk.Image.new_from_icon_name("go-next-symbolic"))
-        row.connect("activated", lambda _r: self._start_send(peer))
-        self.peers_group.add(row)
-        return row
+    def _on_device_clicked(self, key: str) -> None:
+        self._start_send(self.devices.peers[key])
 
     def show_connection_lost(self) -> None:
-        self._searching.set_title("Lost the NearShare App")
-        self._searching.set_description(
-            "The running NearShare app stopped responding. Close this "
-            "window and try again.")
-        self._searching.set_visible(True)
+        self._lost.set_visible(True)
 
     # ---------------------------------------------------------- sending
 
     def _start_send(self, peer: Peer) -> None:
         self._peer = peer
         self._started_at = 0.0
+        self.badge.set_device(peer.device_name, peer.device_type)
+        self.badge.set_progress(0.0)
         self.progress_title.set_text(f"Sending to {peer.device_name}")
-        self.pin_label.set_visible(False)
-        self.result_icon.set_visible(False)
+        self.pin_display.set_visible(False)
+        self.result_label.remove_css_class("error")
         self.result_label.set_text("Connecting…")
-        self.progress_bar.set_fraction(0.0)
-        self.progress_bar.set_visible(True)
         self.cancel_button.set_visible(True)
         self.back_button.set_visible(False)
         self.close_button.set_visible(False)
@@ -325,8 +317,8 @@ class PickerWindow(Adw.ApplicationWindow):
             return  # a late update after the result is already shown
         if not self._started_at:
             self._started_at = time.monotonic()
-            self.pin_label.set_visible(False)
-        self.progress_bar.set_fraction(min(1.0, done / total) if total else 0.0)
+            self.pin_display.set_visible(False)
+        self.badge.set_progress(min(1.0, done / total) if total else 0.0)
         parts = [f"{human_size(done)} of {human_size(total)}"]
         elapsed = time.monotonic() - self._started_at
         if elapsed > 0.5 and done > 0:
@@ -337,42 +329,37 @@ class PickerWindow(Adw.ApplicationWindow):
         self.result_label.set_text(" · ".join(parts))
 
     def show_pin(self, pin: str) -> None:
-        self.pin_label.set_text(pin)
-        self.pin_label.set_visible(True)
+        self.pin_display.set_pin(pin)
+        self.pin_display.set_visible(True)
+        name = self._peer.device_name
         self.result_label.set_text(
-            f"Waiting for {self._peer.device_name} to accept. "
-            "Check that it shows the same PIN.")
+            f"Does {name} show the same PIN? Then accept there.")
+        announce(self, f"PIN {' '.join(pin)}. Check that {name} shows the "
+                       "same.")
 
     def show_result(self, success: bool, message: str | None) -> None:
-        self.pin_label.set_visible(False)
-        self.progress_bar.set_visible(False)
+        self.pin_display.set_visible(False)
+        self.badge.set_progress(1.0 if success else None)
         self.cancel_button.set_visible(False)
-        self.result_icon.set_visible(True)
         self.close_button.set_visible(True)
-        for css in ("success", "error", "dim-label"):
-            self.result_icon.remove_css_class(css)
         if success:
-            self.result_icon.set_from_icon_name("emblem-ok-symbolic")
-            self.result_icon.add_css_class("success")
-            self.progress_title.set_text(
-                f"Sent to {self._peer.device_name}")
+            self.progress_title.set_text(f"Sent to {self._peer.device_name}")
             self.result_label.set_text(
                 f"{count_files(len(self.files))} · {human_size(self.total)}")
             self.close_button.grab_focus()
-            return
-        # Failure or cancel: the device list is one click away, instead
-        # of making the user close the window and right-click again.
-        self.back_button.set_visible(True)
-        if message is None:
-            self.result_icon.set_from_icon_name("process-stop-symbolic")
-            self.result_icon.add_css_class("dim-label")
-            self.progress_title.set_text("Cancelled")
-            self.result_label.set_text("Nothing more was sent.")
         else:
-            self.result_icon.set_from_icon_name("dialog-error-symbolic")
-            self.result_icon.add_css_class("error")
-            self.progress_title.set_text("Couldn't Send")
-            self.result_label.set_text(message)
+            # Failure or cancel: the devices are one click away, instead of
+            # making the user close the window and right-click again.
+            self.back_button.set_visible(True)
+            if message is None:
+                self.progress_title.set_text("Cancelled")
+                self.result_label.set_text("Nothing more was sent.")
+            else:
+                self.progress_title.set_text("Couldn't Send")
+                self.result_label.add_css_class("error")
+                self.result_label.set_text(
+                    message[:1].upper() + message[1:] + ".")
+        announce(self, self.progress_title.get_text())
 
 
 class PickerApplication(Adw.Application):
@@ -471,6 +458,13 @@ class PickerApplication(Adw.Application):
                 for d in result.get("peers", [])}
         self.window.update_peers(peers)
 
+    def look_again(self) -> None:
+        if self.service is not None:
+            self.asyncio_thread.run_coroutine(self.service.browser.restart())
+        else:
+            self.asyncio_thread.run_coroutine(
+                asyncio.to_thread(_control_request, {"cmd": "look-again"}))
+
     def _start_ephemeral_browser(self) -> None:
         self.service = NearShareService(device_name=prefs.device_name())
         self.device_name = self.service.device_name
@@ -509,7 +503,7 @@ class PickerApplication(Adw.Application):
         except Exception as exc:
             self._progress.drop("send")
             idle(self._safe_window_call(
-                "show_result", False, str(exc) or type(exc).__name__))
+                "show_result", False, describe_error(exc)))
         else:
             self._progress.drop("send")
             idle(self._safe_window_call("show_result", True, None))

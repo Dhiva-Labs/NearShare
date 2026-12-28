@@ -108,7 +108,12 @@ class Advertiser:
         self._aiozc = None
         self._info = None
         try:
-            await aiozc.async_unregister_service(info)
+            # Returns once the goodbye is queued, with something to wait for
+            # until it has been sent. Closing before that left the computer
+            # in other devices' lists until the record expired.
+            sent = await aiozc.async_unregister_service(info)
+            if sent is not None:
+                await sent
         finally:
             await aiozc.async_close()
 
