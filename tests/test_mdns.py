@@ -361,6 +361,24 @@ def test_browser_resolves_a_peer() -> None:
     print("browser: resolved record becomes a Peer and fires on_change once")
 
 
+def test_browser_keeps_the_address() -> None:
+    async def go():
+        with patched():
+            isolate_names_cache()
+            b, _ = fresh_browser()
+            name = full_name("TWOA")
+            for order in (["192.168.7.20", "10.8.0.3"],
+                          ["10.8.0.3", "192.168.7.20"]):
+                FakeInfo.records[name] = {"addresses": order}
+                await b._resolve(name)
+                assert b.peers[name].host == "192.168.7.20"
+            FakeInfo.records[name] = {"addresses": ["10.8.0.3"]}
+            await b._resolve(name)
+            assert b.peers[name].host == "10.8.0.3"  # really moved
+    run(go())
+    print("browser: a device with two addresses does not seem to move")
+
+
 def test_browser_skips_unresolvable_and_addressless() -> None:
     async def go():
         with patched():
@@ -666,6 +684,7 @@ def main() -> int:
     test_local_ipv4s_falls_back_on_bad_output()
     test_local_addresses_fallback_to_loopback()
     test_browser_resolves_a_peer()
+    test_browser_keeps_the_address()
     test_browser_skips_unresolvable_and_addressless()
     test_browser_self_filtering()
     test_browser_malformed_instance_names()

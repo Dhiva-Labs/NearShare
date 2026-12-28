@@ -40,7 +40,7 @@ from ..core.connection import (Events, PairRequest,  # noqa: E402
                                describe_error)
 from ..core.hotspot import Hotspot  # noqa: E402
 from ..core.mdns import Peer  # noqa: E402
-from ..core.qr import QrError, QrInvitation  # noqa: E402
+from ..core.qr import QrError, QrGone, QrInvitation  # noqa: E402
 from ..core.service import AlreadyRunning, NearShareService  # noqa: E402
 from ..core.trust import TrustedDevice  # noqa: E402
 from . import prefs  # noqa: E402
@@ -369,7 +369,8 @@ class CodePage(Page):
                 self.window.on_transfer_error(ident, row.device,
                                               describe_error(exc))
             elif isinstance(exc, QrError):
-                session.failed(invitation, str(exc))
+                session.failed(invitation, str(exc),
+                               isinstance(exc, QrGone))
 
         return self.app.asyncio_thread.run_coroutine(
             service.send_by_code(
@@ -379,7 +380,8 @@ class CodePage(Page):
 
     def _sending(self, invitation: QrInvitation, peer: Peer,
                  files: list[Path]) -> None:
-        self.window._add_send_row(self._idents[invitation], peer, files)
+        self.window._add_send_row(self._idents[invitation], peer, files,
+                                  by_code=True)
         idle(self._leave)
 
     def _leave(self) -> None:
@@ -746,7 +748,9 @@ class NearShareWindow(Adw.ApplicationWindow):
         self._set_searching(False)
 
     def _look_again(self) -> None:
+        self._come_home()
         if self._settle_source:
+            self.field.ping(times=3)
             return  # already looking
         self._set_searching(True)
         self.field.ping(times=3)
@@ -896,6 +900,8 @@ class NearShareWindow(Adw.ApplicationWindow):
         somebody else."""
         files = self._sendable(paths)
         if files:
+            if self.nav.get_visible_page() is not self.pages["qr"]:
+                self._come_home()  # to pick a device
             self._set_staged(self._staged + [f for f in files
                                              if f not in self._staged])
 
@@ -943,6 +949,11 @@ class NearShareWindow(Adw.ApplicationWindow):
                 on_files(paths)
 
         dialog.open_multiple(self, None, on_chosen)
+
+    def _come_home(self) -> None:
+        """Where the devices are, unless they are in view beside the page."""
+        if self.away and not self._wide:
+            self.nav.pop_to_tag("home")
 
     def _choose_files_to_stage(self) -> None:
         self._choose_files("Choose Files to Send", self.stage_files)
@@ -998,13 +1009,15 @@ class NearShareWindow(Adw.ApplicationWindow):
         self.open_page("qr")
 
     def _add_send_row(self, session: str, peer: Peer,
-                      files: list[Path]) -> None:
+                      files: list[Path], by_code: bool = False) -> None:
         def retry(row: _TransferRow) -> None:
             # The same device may be back under another address by now.
             now = next((p for p in self.devices.peers.values()
                         if p.device_name == peer.device_name), None)
-            if now is None:
-                # Perhaps it never was visible and only scanned a code.
+            if now is None or by_code:
+                # Perhaps it never was visible and only scanned a code; that
+                # code is used up.
+                self._remove_row(row)
                 self._set_staged(self._sendable(files))
                 self.open_page("qr")
                 return
@@ -1718,6 +1731,8 @@ class NearShareApplication(Adw.Application):
         elif verb == "quit":
             self.quit()
         elif verb == "received":
+            # Not there before the first file has arrived.
+            self.service.download_dir.mkdir(parents=True, exist_ok=True)
             _open_folder(self.service.download_dir)
         else:
             self.show([], self._take_token())

@@ -52,6 +52,8 @@ VALID_SECONDS = 120.0
 SETTLE_SECONDS = 1.5
 # How long the device that scanned it waits for its files at most.
 CHOOSING_SECONDS = 600.0
+# How long it may be missing meanwhile before it counts as gone.
+GONE_SECONDS = 4.0
 
 
 class QrError(Exception):
@@ -61,6 +63,10 @@ class QrError(Exception):
 def _derive(key: bytes, info: bytes) -> bytes:
     return HKDF(algorithm=hashes.SHA256(), length=16, salt=None,
                 info=info).derive(key)
+
+
+class QrGone(QrError):
+    """The phone scanned the code, and left before it got its files."""
 
 
 class QrInvitation:

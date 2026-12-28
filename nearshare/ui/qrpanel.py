@@ -79,11 +79,16 @@ class CodeView(Gtk.Box):
         if not waiting:
             self.code.set_text("")
 
-    def show_code(self, url: str) -> None:
+    def show_code(self, url: str, left: str = "") -> None:
+        """left: the phone that had scanned the last code, and gave up."""
         self.code.set_text(url)
-        self._title.set_label("Scan with the phone's camera")
-        self._text.set_label("Then open the link it shows. Both devices have "
-                             "to be on the same Wi\u2011Fi.")
+        self._title.set_label(f"{left} stopped waiting. Scan once more"
+                              if left else "Scan with the phone's camera")
+        self._text.set_label(
+            "Choose the files first this time, then they are sent as soon as "
+            "the phone has scanned." if left and not self._files.get_label()
+            else "Then open the link it shows. Both devices have to be on the "
+            "same Wi\u2011Fi.")
         self._show("waiting")
 
     def set_files(self, files: list[Path]) -> None:
@@ -130,12 +135,12 @@ class CodeSession:
         view.set_files(files)
         self._new_code()
 
-    def _new_code(self) -> bool:
+    def _new_code(self, left: str = "") -> bool:
         invitation = QrInvitation()
-        self._view.show_code(invitation.url)
+        self._view.show_code(invitation.url, left)
         self._runs[invitation] = self._run(invitation, self)
         self._timer = GLib.timeout_add_seconds(
-            int(VALID_SECONDS - OVERLAP_SECONDS), self._new_code)
+            int(VALID_SECONDS - OVERLAP_SECONDS), lambda: self._new_code())
         return False
 
     def _stop(self, keep: QrInvitation | None = None) -> None:
@@ -189,12 +194,17 @@ class CodeSession:
         """The code whose transfer has begun."""
         return self._chosen if self._answer is None else None
 
-    def failed(self, invitation: QrInvitation, message: str) -> None:
+    def failed(self, invitation: QrInvitation, message: str,
+               gone: bool = False) -> None:
         """Before anything was sent."""
         if self.closed or self._runs.pop(invitation, None) is None:
             return
         if self._chosen is None and self._runs and not invitation.hosts:
             return  # ran out; the next code is on screen already
-        self._answer = None
+        name = self.peer.device_name if self.peer else ""
+        self._answer = self._chosen = self.peer = None
         self._stop()
-        self._view.show_problem(message)
+        if gone:
+            self._new_code(name)
+        else:
+            self._view.show_problem(message)

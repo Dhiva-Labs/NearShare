@@ -39,8 +39,8 @@ from .connection import (MAX_DEVICE_NAME_CHARS, Events, InboundConnection,
                          random_endpoint_id)
 from .mdns import (Advertiser, Browser, Peer, _interfaces, _local_addresses,
                    loopback_only)
-from .qr import (CHOOSING_SECONDS, SETTLE_SECONDS, VALID_SECONDS, QrError,
-                 QrInvitation)
+from .qr import (CHOOSING_SECONDS, GONE_SECONDS, SETTLE_SECONDS,
+                 VALID_SECONDS, QrError, QrGone, QrInvitation)
 from .trust import TrustStore
 
 log = logging.getLogger("nearshare.service")
@@ -543,14 +543,19 @@ class NearShareService:
         first, second = loop.create_future(), loop.create_future()
         latest: list[Peer] = []
         names_told: list[str] = []  # by a phone that hides its name
+        present = [False]
+        changed = asyncio.Event()
 
         def look(peers: dict[str, Peer]) -> None:
             # Also after the first answer: a second one stops everything,
             # up to the moment the files are announced.
+            present[0] = False
+            changed.set()
             for peer in peers.values():
                 name = invitation.read(peer.qr_record)
                 if name is None:
                     continue
+                present[0] = True
                 invitation.hosts.add(peer.host)
                 name = clean_text(name, MAX_DEVICE_NAME_CHARS)
                 if name:
@@ -577,13 +582,21 @@ class NearShareService:
                 on_scanned(latest[0])
             if callable(files):
                 choosing = asyncio.ensure_future(files(latest[0]))
-                await asyncio.wait({choosing, second},
-                                   timeout=CHOOSING_SECONDS,
-                                   return_when=asyncio.FIRST_COMPLETED)
-                invitation.check_single()
-                if not choosing.done():
-                    raise QrError("the phone has waited long enough. Show "
-                                  "a new code")
+                until = loop.time() + CHOOSING_SECONDS
+                while not choosing.done():
+                    # A phone does not wait for ever, and says goodbye. Better
+                    # to hear that now than after the files are chosen.
+                    changed.clear()
+                    news = asyncio.ensure_future(changed.wait())
+                    done, _ = await asyncio.wait(
+                        {choosing, second, news},
+                        timeout=until - loop.time() if present[0]
+                        else GONE_SECONDS,
+                        return_when=asyncio.FIRST_COMPLETED)
+                    news.cancel()
+                    invitation.check_single()
+                    if not done:
+                        raise QrGone("the phone stopped waiting")
                 files = choosing.result()
             await self.send_files(latest[0], files, session, invitation)
         finally:

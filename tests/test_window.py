@@ -283,6 +283,7 @@ def test_text(app, outside: Outside) -> None:
 
 
 def test_pages(app, outside: Outside) -> None:
+    (TMP / "a file.txt").write_text("x")
     """Settings are part of the window, and what goes on stays in view."""
     from nearshare.ui import prefs
     window = app.window
@@ -347,6 +348,20 @@ def test_pages(app, outside: Outside) -> None:
         window.open_page(tag)
     window.nav.pop()
     assert not window.away
+    # From another page, these two lead to where their effect is.
+    window.set_default_size(500, 700)
+    window.open_page("settings")
+    window.stage_files([TMP / "a file.txt"])
+    assert not window.away and window._staged
+    window._set_staged([])
+    window.open_page("settings")
+    window.activate_action("win.look-again", None)
+    assert not window.away
+    app.service.download_dir = TMP / "new" / "folder"
+    with mock.patch.object(app_mod, "_open_folder") as opened:
+        app._on_top_bar("received")
+    assert opened.call_args.args[0].is_dir()
+    app.service.download_dir = folder
     window._show_shortcuts()
     app._show_about()
     pump(0.5)
@@ -524,6 +539,22 @@ def test_qr_code(app, outside: Outside) -> None:
     assert shown() != code
     done = len(window._completed)
     announce(ScanningPhone(code).token, target.port)
+    wait_for(lambda: len(window._completed) > done)
+    wait_for(lambda: not window.away and not service._watchers)
+
+    # The phone gives up before files are chosen: a new code, and the files
+    # chosen meanwhile are kept for it.
+    window._show_qr()
+    code = shown()
+    announce(ScanningPhone(code).token, target.port)
+    wait_for(lambda: view.state == "ready")
+    app.asyncio_thread.loop.call_soon_threadsafe(service._peers_changed, {})
+    wait_for(lambda: view.state == "waiting")
+    assert shown() != code and "Pixel stopped waiting" in view._title.get_label()
+    with chooser([path]):
+        view.early_button.emit("clicked")
+    done = len(window._completed)
+    announce(ScanningPhone(shown()).token, target.port)
     wait_for(lambda: len(window._completed) > done)
     wait_for(lambda: not window.away and not service._watchers)
 

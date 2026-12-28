@@ -331,9 +331,21 @@ async def test_files_after_scanning() -> None:
         await laptop.refused("more than one device")
         assert chosen.cancelled() and not laptop.service._watchers
 
+        # The phone gives up while files are being chosen: known at once.
+        # Gone for a moment, as when it renews its announcement, is not.
+        with mock.patch("nearshare.core.service.GONE_SECONDS", 0.4):
+            laptop, chosen = await scanned_by(target)
+            laptop.service._peers_changed({})
+            await asyncio.sleep(0.2)
+            laptop.announce(target.service.port, laptop.phone.token)
+            await asyncio.sleep(0.5)
+            assert not laptop.task.done()
+            laptop.service._peers_changed({})
+            await laptop.refused("stopped waiting")
+
         with mock.patch("nearshare.core.service.CHOOSING_SECONDS", 0.3):
             laptop, chosen = await scanned_by(target)
-            await laptop.refused("waited long enough")
+            await laptop.refused("stopped waiting")
         assert not laptop.code.usable and len(target.asked) == asked
     print("files after scanning: sent, with every rule still in force")
 

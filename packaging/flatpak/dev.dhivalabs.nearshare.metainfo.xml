@@ -17,9 +17,9 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.2.0" date="2026-12-28">
+    <release version="1.2.0" date="2026-12-29">
       <description>
-        <p>A new main window with the nearby devices around this computer. NearShare no longer opens files on a double click, and "Send with NearShare" can be added to the right-click menu. Two computers with NearShare can trust each other after comparing a PIN once. The window adapts to every tile, and it follows the computer to another network, reports every failed transfer, and checks what other devices send more strictly.</p>
+        <p>A new main window with the nearby devices around this computer. NearShare no longer opens files on a double click, and "Send with NearShare" can be added to the right-click menu. Two computers with NearShare can trust each other after comparing a PIN once. Computers with long names appear on phones again, and a QR code sends to a phone that does not show up. Requests and settings are part of the window, and NearShare can keep running in the background with an icon in the top bar. The window adapts to every tile, and it follows the computer to another network, reports every failed transfer, and checks what other devices send more strictly.</p>
       </description>
     </release>
     <release version="1.1.0" date="2026-11-14">

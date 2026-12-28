@@ -468,6 +468,12 @@ class Browser:
             return
         if loopback_only() and not addresses[0].startswith("127."):
             return  # Linux passes on what other programs here receive
+        known = self._found.get(name)
+        if known is not None and known.host in addresses:
+            # A device with several addresses lists them in any order. It
+            # must not look as if it had moved, or were two (see qr.py).
+            addresses.remove(known.host)
+            addresses.insert(0, known.host)
         # Advertisements from THIS machine (the GUI app, the picker, a
         # CLI ephemeral service — each has its own endpoint id, so the
         # id-based ignore list alone can't catch siblings): drop them.

@@ -442,6 +442,8 @@ from its name, so you recognise it; the PIN is what proves who it is.
 - **QR code**: **Show QR Code** shows it at once; scan it with the phone's
   camera and open the link. Choose the files before or after. The phone need
   not be visible or have Bluetooth on, but it has to be on the same Wi-Fi.
+  This is for sending to a phone; a phone that wants to send finds this
+  computer in its share sheet while it is visible.
 - **Nobody there?** Look Again (F5) starts the search over.
 - **Trust another computer**: see [Trusted devices](#trusted-devices).
 - **Settings** (the gear, or Ctrl+,) are pages of the window: the name other
