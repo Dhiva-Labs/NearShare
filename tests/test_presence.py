@@ -69,7 +69,11 @@ async def test_vanished() -> None:
     laptop = await Program("Laptop", "BBBB", "other").up()
     await until(lambda: len(browser.peers) == 2)
 
-    await browser._address_check  # they share an address here
+    # They share an address here, so each announcement of one asks for the
+    # other; wait until both have announced themselves for the last time.
+    await asyncio.sleep(2)
+    while (check := browser._address_check) and not check.done():
+        await check
     sent = []
 
     def question(_flags):
